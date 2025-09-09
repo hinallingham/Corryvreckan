@@ -441,7 +441,8 @@ StatusCode Tracking4D::run(const std::shared_ptr<Clipboard>& clipboard) {
 
                 // Determine whether a track can still be assembled given the number of current hits and the number of
                 // detectors to come. Reduces computing time.
-                if((refTrack.getNClusters() + (trees.size() - detector_nr + 1)+(num_detectors-min_hits_on_track_)) < min_hits_on_track_) {
+                if((refTrack.getNClusters() + (trees.size() - detector_nr + 1) + (num_detectors - min_hits_on_track_)) <
+                   min_hits_on_track_) {
                     LOG(DEBUG) << "No chance to find a track - too few detectors left: " << refTrack.getNClusters() << " + "
                                << trees.size() << " - " << detector_nr << " < " << min_hits_on_track_;
                     continue;
