@@ -88,6 +88,7 @@ namespace corryvreckan {
         // configuration parameters:
         std::string m_inputDirectory;
         std::filesystem::path m_inputPath;
+        double ref_clock_frequency_;
 
         // data information
         heartbeatData m_hbData;
@@ -121,9 +122,10 @@ namespace corryvreckan {
         std::tuple<uint32_t, uint32_t> m_colrow;
 
         // conversion factor from:
-        // heartbeat tdc (25ns)
-        // fine tdc (~1.56ns | 1/640 MHz^-1)
-        // ultrafine tdc (~195 ps | 1/(8*640) MHz^-1)
+        // ref_clock_frequency typically equals 40.08 MHz but can also be 40 MHz
+        // heartbeat tdc (~25n | 1/40.08 MHz^-1)
+        // fine tdc (~1.56ns | 1/(16 * 40.08 MHz) | 1/641.28 MHz^-1)
+        // ultrafine tdc (~195 ps | 1/(8 * 16 * 40.08 MHz) | 1/(8 * 641.28) MHz^-1)
 
         // location of the digital pixels in the matrix for filtering
         std::tuple<uint32_t, uint32_t> m_digColRow[8] = {
@@ -181,17 +183,17 @@ namespace corryvreckan {
         // converts gray encoded bits to binary
         uint16_t GrayToBin(uint16_t val);
 
-        // Decode TOT. Units are period of 8*640MHz (195 ps)
+        // Decode TOT. Units are period of 8*16*ref_clock_frequnecy_ (~195 ps)
         uint64_t fullTot(uint64_t ftoa_rise, uint64_t ftoa_fall, uint64_t uftoa_start, uint64_t uftoa_stop, uint64_t tot) {
             return ((tot << 7) + ((ftoa_rise - ftoa_fall) << 3) - (uftoa_start - uftoa_stop));
         }
 
-        // Decode TOA. Units are period of 8*640MHz (195 ps)
+        // Decode TOA. Units are period of 8*16*ref_clock_frequnecy_ (195 ps)
         uint64_t fullToa(uint64_t toa, uint64_t uftoa_start, uint64_t uftoa_stop, uint64_t ftoa_rise) {
             return ((toa << 7) - (ftoa_rise << 3) + (uftoa_start - uftoa_stop));
         }
 
-        // Corrects latency delay due to DDLL clock distribution. Units are period of 8*640MHz (195 ps)
+        // Corrects latency delay due to DDLL clock distribution. Units are period of 8*16*ref_clock_frequnecy_ (195 ps)
         uint64_t toa_clkdll_correction(uint64_t spgroup_addr = 0) { return spgroup_addr << 2; }
 
         // address including pixel, super pixel and super pixel group values
@@ -206,16 +208,16 @@ namespace corryvreckan {
         // pixel address
         uint64_t getPixel(uint64_t packet) { return (packet >> 46) & 0x7; }
 
-        // Time of Arrival (ToA) | units of 25 ns (1/(40 MHz))
+        // Time of Arrival (ToA) | units of ~25 ns (1/ref_clock_frequency_)
         uint16_t getToA(uint64_t packet) { return (packet >> 30) & 0xffff; }
 
-        // fine ToA rising edge | units of ~1.56 ns (1/(640 MHz)
+        // fine ToA rising edge | units of ~1.56 ns (1/(16 * ref_clock_frequency_)
         uint64_t getFToARise(uint64_t packet) { return (packet >> 17) & 0x1f; }
 
-        // fine ToA falling edge | units of ~1.56 ns (1/(640 MHz)
+        // fine ToA falling edge | units of ~1.56 ns (1/(16 * ref_clock_frequency_)
         uint64_t getFToAFall(uint64_t packet) { return (packet >> 12) & 0x1f; }
 
-        // Time over Threshold | units of 25 ns  (1/(40 MHz))
+        // Time over Threshold | units of 25 ns  (1/(ref_clock_frequency_))
         uint64_t getToT(uint64_t packet) { return (packet >> 1) & 0x7ff; }
 
         // bit to register whether another hit was coming in while pixel was busy

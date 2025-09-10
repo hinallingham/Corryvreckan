@@ -28,11 +28,13 @@ using namespace std;
 EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<Detector> detector)
     : Module(config, detector), m_detector(detector), m_currentEvent(0) {
     config_.setDefault<size_t>("buffer_depth", 10000);
+    config_.setDefault<double>("ref_clock_frequency", 40.08);
     m_buffer_depth = config_.get<size_t>("buffer_depth");
 
     // Take input directory from global parameters
     m_inputDirectory = config_.getPath("input_directory");
     m_inputPath = config_.getPath("input_directory");
+    ref_clock_frequency_ = config_.get<double>("ref_clock_frequency");
 }
 
 void EventLoaderTimepix4::initialize() {
@@ -137,7 +139,7 @@ void EventLoaderTimepix4::initialize() {
     // ToA
     title = m_detector->getName() + " RawToA; ToA; # entries";
     hRawToA = new TH1F("RawToA", title.c_str(), 1 << 16, -0.5, (1 << 16) - 0.5);
-    title = m_detector->getName() + " RawExtendedToA; Raw Extended ToA [25 ns]; # entries";
+    title = m_detector->getName() + " RawExtendedToA; Raw Extended ToA [~25 ns]; # entries";
     hRawExtendedToA = new TH1F("RawExtendedToA", title.c_str(), 1000, 0, 1E10);
     title = m_detector->getName() + " RawFullToA; Raw Full ToA [~195 ps]; # entries";
     hRawFullToA = new TH1F("RawFullToA", title.c_str(), 1000, 0, 1E12);
@@ -155,12 +157,12 @@ void EventLoaderTimepix4::initialize() {
     hUfToAStart = new TH1F("ufToA_start", title.c_str(), 1 << 4, -0.5, (1 << 4) - 0.5);
 
     // ToT
-    title = m_detector->getName() + " rawToT; Raw ToT [25 ns]; # entries";
+    title = m_detector->getName() + " rawToT; Raw ToT [~25 ns]; # entries";
     hRawToT = new TH1F("rawToT", title.c_str(), 1000, -0.5, 999.5);
     title = m_detector->getName() + " rawFullToT; Raw Full ToT [~195 ps]; # entries";
     hRawFullToT = new TH1F("rawFullToT", title.c_str(), 1000, -0.5, 99999.5);
     title = m_detector->getName() + " ToT; ToT [ns]; # entries";
-    hToT = new TH1F("ToT", title.c_str(), 1000, -0.5, 99999.5 * 1 / (8 * 640e-3));
+    hToT = new TH1F("ToT", title.c_str(), 1000, -0.5, 99999.5 * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3));
 
     // Pixel Pileup
     title = m_detector->getName() + " PileUp; Pileup; # entries";
@@ -282,8 +284,10 @@ bool EventLoaderTimepix4::decodeNextWord() {
                         if(!digCompare) {
                             uint32_t col = std::get<0>(m_colrow);
                             uint32_t row = std::get<1>(m_colrow);
-                            long double correctedTime = static_cast<long double>(m_fullToa) * 1 / (8 * 640e-3); // time in ns
-                            double correctedToT = static_cast<double>(m_fullTot) * 1 / (8 * 640e-3);            // tot in ns
+                            long double correctedTime = static_cast<long double>(m_fullToa) * 1 /
+                                                        (8 * 16 * ref_clock_frequency_ * 1E-3); // time in ns
+                            double correctedToT =
+                                static_cast<double>(m_fullTot) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // tot in ns
                             //                        LOG(WARNING) << "Time of pixel data: " << correctedTime;
                             auto pixel = std::make_shared<Pixel>(
                                 detectorID, col, row, static_cast<int>(m_fullTot), correctedToT, correctedTime);
