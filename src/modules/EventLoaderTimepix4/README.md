@@ -25,6 +25,8 @@ Currently calibration such as ToT->Charge, VCO calibration and Timewalk calibrat
 ### Parameters
 
 * `input_directory`: Path to the directory above the data directory for each device. The device name is added to the path during the module.
+* `buffer_depth`: Sets the size of the pixel buffer for sorting. Needs to be sufficiently large to account for the two data streams. Defaults to 10000.
+* `ref_clock_frequency`: Sets the input clock frequency for the system used for time conversion and synchronization. System can operate with different input clocks based on SPIDR4 configuration. Defaults to 40.08 MHz used by the TPX4 telescope.
 
 ### Plots produced
 
