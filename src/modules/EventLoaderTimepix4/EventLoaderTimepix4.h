@@ -139,6 +139,9 @@ namespace corryvreckan {
         std::map<std::pair<std::string, uint32_t>, double> VCO_0_16__31_;
         std::map<std::pair<std::string, uint32_t>, double> VCO_1__15_;
 
+        bool VCOCorr_ = false;
+        std::filesystem::path VCOCalibPath_;
+
         // location of the digital pixels in the matrix for filtering
         std::tuple<uint32_t, uint32_t> m_digColRow[8] = {
             {0, 0}, {4, 1}, {441, 2}, {445, 3}, {2, 508}, {6, 509}, {443, 510}, {447, 511}};

@@ -40,6 +40,13 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     ref_clock_frequency_ = config_.get<double>("ref_clock_frequency");
     VCO_min_hit_ = config_.get<uint16_t>("VCO_min_hit");
     calculate_VCO_ = config_.get<bool>("calculate_VCO");
+
+    // calibration and correction paths
+    if(config_.has("vco_calibration_path")) {
+        LOG(STATUS) << "Loading VCO calibration";
+        VCOCalibPath_ = config_.getPath("vco_calibration_path");
+        VCOCorr_ = true;
+    }
 }
 
 void EventLoaderTimepix4::initialize() {
@@ -294,6 +301,12 @@ bool EventLoaderTimepix4::decodeNextWord() {
                         }
                         if(!digCompare) {
                             //                        LOG(WARNING) << "Time of pixel data: " << correctedTime;
+
+                            // correction for VCO frequency
+                            if(VCOCorr_) {
+                                LOG(DEBUG) << "Performing VCO time correction";
+                                time = VCOCorrectedTime(time, m_ftoa_rise, m_col, m_row);
+                            }
                             auto pixel =
                                 std::make_shared<Pixel>(detectorID, m_col, m_row, static_cast<int>(m_fullTot), ToT, time);
                             pixel->setCharge(ToT);
