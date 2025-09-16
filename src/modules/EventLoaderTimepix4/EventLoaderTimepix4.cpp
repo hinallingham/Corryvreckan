@@ -31,6 +31,8 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     config_.setDefault<double>("ref_clock_frequency", 40.08);
     config_.setDefault<bool>("calculate_VCO", false);
     config_.setDefault<uint16_t>("VCO_min_hit", 3000);
+    config_.setDefault<uint16_t>("digital_Pixels", 0);
+    config_.setDefault<std::string>("digital_timepix", "Timepix4_0");
 
     m_buffer_depth = config_.get<size_t>("buffer_depth");
 
@@ -40,12 +42,30 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     ref_clock_frequency_ = config_.get<double>("ref_clock_frequency");
     VCO_min_hit_ = config_.get<uint16_t>("VCO_min_hit");
     calculate_VCO_ = config_.get<bool>("calculate_VCO");
+    digTimepix_ = config_.get<std::string>("digital_timepix");
 
     // calibration and correction paths
     if(config_.has("vco_calibration_path")) {
         LOG(STATUS) << "Loading VCO calibration";
         VCOCalibPath_ = config_.getPath("vco_calibration_path");
         VCOCorr_ = true;
+    }
+
+    if(config_.has("timewalk_correction_path")) {
+        LOG(STATUS) << "Loading Timewalk correction";
+        TimeWalkCorrectionPath_ = config_.getPath("timewalk_correction_path");
+        twCorr_ = true;
+    }
+
+    // if readout from digital pixels is enabled, check which digital pixel should be chosen and read this into the triggers.
+    if(config_.has("digital_Pixels")) {
+        digitalPix_ = config_.get<bool>("digital_Pixels");
+        if(digitalPix_) {
+            dRow_ = config_.get<bool>("d_row");
+            dCol_ = config_.get<bool>("d_col");
+            LOG(STATUS) << "Reading digital pixel data of col " << dCol_ << " and row " << dRow_
+                        << " into event trigger data.";
+        }
     }
 }
 
@@ -187,6 +207,11 @@ StatusCode EventLoaderTimepix4::run(const std::shared_ptr<Clipboard>& clipboard)
     // be done in one of two ways: by taking all data in the time interval (t,t+delta), or by
     // loading a fixed number of pixels (ie. 2000 at a time)
 
+    if(m_detector->getType() == "tpx4digipix")
+        digitalReadout_ = true;
+    else
+        digitalReadout_ = false;
+
     // Check if event frame is defined:
     auto event = clipboard->getEvent();
 
@@ -298,6 +323,39 @@ bool EventLoaderTimepix4::decodeNextWord() {
                         bool digCompare = false;
                         for(const auto& digColRow : m_digColRow) {
                             digCompare = compareTupleEq(digColRow, m_colrow);
+                            if(digCompare) {
+                                if(!digitalPix_ || !digitalReadout_) { // if digital readout is disabled or the chosen chip
+                                    // is not correct then no data is read in.
+                                    LOG(DEBUG) << "Pixel data from digital pixel array! Not added to pixel clipboard!";
+                                    break;
+                                } else {
+                                    if(m_col == dCol_ && m_row == dRow_) {
+                                        auto trig = std::make_shared<TimerSignal>(detectorID, time, TimerType::TRIGGER);
+                                        std::string tag = "DigitalPixel_c" + std::to_string(m_col) + "_r" +
+                                                          std::to_string(m_row) + "_" + m_detector->getName();
+                                        trig->setTag(tag);
+                                        sorted_triggers_.push(trig);
+                                        hDigitalHitTime->Fill(static_cast<double>(Units::convert(time, "s")));
+                                        hDigitalHitMap->Fill(m_col, m_row);
+                                        hDigitalRawToT->Fill(static_cast<double>(m_tot));
+                                        hDigitalRawFullToT->Fill(static_cast<double>(m_fullTot));
+                                        hDigitalToT->Fill(ToT);
+                                        hDigitalRawToA->Fill(m_toa);
+                                        hDigitalRawExtendedToA->Fill(static_cast<double>(m_ext_toa));
+                                        hDigitalRawFullToA->Fill(static_cast<double>(m_fullToa));
+                                        hDigitalFToAFall->Fill(static_cast<double>(m_ftoa_fall));
+                                        hDigitalFToARise->Fill(static_cast<double>(m_ftoa_rise));
+                                        hDigitalUfToAStart->Fill(static_cast<double>(m_uftoa_start));
+                                        hDigitalUfToAStop->Fill(static_cast<double>(m_uftoa_stop));
+
+                                        hDigitalPileUp->Fill(static_cast<double>(m_pileup));
+
+                                        LOG(DEBUG)
+                                            << "Pixel data from chosen digital pixel array to be added to event trigger!";
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         if(!digCompare) {
                             // Known issue of TPX4 data where sometimes 0 tot hits get registered, these should be ignored.
@@ -588,6 +646,30 @@ bool EventLoaderTimepix4::loadData(const std::shared_ptr<Clipboard>& clipboard, 
             sorted_pixels_.pop();
         }
 
+        // Refill buffer
+        fillBuffer();
+    }
+
+    while(!sorted_triggers_.empty()) {
+        auto trig = sorted_triggers_.top();
+
+        auto position = event->getTimestampPosition(trig->timestamp());
+
+        if(position == Event::Position::AFTER) {
+            LOG(DEBUG) << "Stopping processing event, trigger is after "
+                          "event window ("
+                       << Units::display(trig->timestamp(), {"s", "us", "ns"}) << " > "
+                       << Units::display(event->end(), {"s", "us", "ns"}) << ")";
+            break;
+        } else if(position == Event::Position::BEFORE) {
+            LOG(TRACE) << "Skipping signal, is before event window (" << Units::display(trig->timestamp(), {"s", "us", "ns"})
+                       << " < " << Units::display(event->start(), {"s", "us", "ns"}) << ")";
+            sorted_triggers_.pop();
+        } else {
+            event->addTrigger(trigID_, trig->timestamp());
+            trigID_++;
+            sorted_triggers_.pop();
+        }
         // Refill buffer
         fillBuffer();
     }

@@ -87,6 +87,21 @@ namespace corryvreckan {
         TH1F* hHitTime;
         TH1F* hPileUp;
 
+        // ROOT graphs for digital pixels
+        TH2F* hDigitalHitMap;
+        TH1F* hDigitalRawToT;
+        TH1F* hDigitalRawFullToT;
+        TH1F* hDigitalToT;
+        TH1F* hDigitalRawToA;
+        TH1F* hDigitalRawExtendedToA;
+        TH1F* hDigitalFToARise;
+        TH1F* hDigitalFToAFall;
+        TH1F* hDigitalUfToAStop;
+        TH1F* hDigitalUfToAStart;
+        TH1F* hDigitalRawFullToA;
+        TH1F* hDigitalHitTime;
+        TH1F* hDigitalPileUp;
+
         // configuration parameters:
         std::string m_inputDirectory;
         std::filesystem::path m_inputPath;
@@ -153,6 +168,12 @@ namespace corryvreckan {
         // location of the digital pixels in the matrix for filtering
         std::tuple<uint32_t, uint32_t> m_digColRow[8] = {
             {0, 0}, {4, 1}, {441, 2}, {445, 3}, {2, 508}, {6, 509}, {443, 510}, {447, 511}};
+        bool digitalPix_;
+        uint16_t dCol_;
+        uint16_t dRow_;
+        std::string digTimepix_;
+        bool digitalReadout_ = false;
+        uint32_t trigID_{0};
 
         uint m_fIndex = 0;
 
@@ -174,6 +195,8 @@ namespace corryvreckan {
         };
 
         std::priority_queue<std::shared_ptr<Pixel>, PixelVector, CompareTimeGreater<Pixel>> sorted_pixels_;
+        std::priority_queue<std::shared_ptr<TimerSignal>, TimerSignalVector, CompareTimeGreater<TimerSignal>>
+            sorted_triggers_;
 
         // decodes the next word, consisting of a header which tells me how many following datapackets are part of
         // (pixel/heartbeat data)
