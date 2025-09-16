@@ -134,6 +134,12 @@ void EventLoaderTimepix4::initialize() {
                 LOG(INFO) << "Found VCO calibration for " << m_detector->getName();
             }
 
+            // if timewalk correction is enabled
+            if(twCorr_) {
+                loadTimeWalkCorrection(TimeWalkCorrectionPath_);
+                LOG(INFO) << "Found timewalk correction for " << m_detector->getName();
+            }
+
             // The header is repeated in every new data file, thus skip it for all.
             uint64_t headerID;
 
