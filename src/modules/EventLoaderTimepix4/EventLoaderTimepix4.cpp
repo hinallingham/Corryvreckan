@@ -381,6 +381,7 @@ bool EventLoaderTimepix4::decodeNextWord() {
                                 std::make_shared<Pixel>(detectorID, m_col, m_row, static_cast<int>(m_fullTot), ToT, time);
                             pixel->setCharge(ToT);
                             sorted_pixels_.push(pixel);
+                            hits_++;
 
                             // Filling of histograms
                             hHitMap->Fill(m_col, m_row);
@@ -840,4 +841,14 @@ long double EventLoaderTimepix4::twCorrectedTime(long double time, double charge
                    << time - correctedTime;
     }
     return correctedTime;
+}
+
+void EventLoaderTimepix4::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
+
+    if(calculate_VCO_) {
+        LOG(INFO) << "Performing VCO calibration";
+        calculate_VCO_calibration();
+    }
+
+    LOG(INFO) << "Found " << hits_ << " hits in the data.";
 }

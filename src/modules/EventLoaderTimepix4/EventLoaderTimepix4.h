@@ -37,6 +37,8 @@ namespace corryvreckan {
         void initialize() override;
         StatusCode run(const std::shared_ptr<Clipboard>& clipboard) override;
 
+        void finalize(const std::shared_ptr<ReadonlyClipboard>& clipboard) override;
+
     private:
         enum headerIdentifier : uint8_t {
             pixel_data = 0x00,
@@ -118,6 +120,8 @@ namespace corryvreckan {
         std::vector<uint64_t> m_dataBuffer;
         uint64_t m_dataPacket;
         long long int m_currentEvent;
+
+        uint64_t hits_ = 0;
 
         // pixel packet variables
         uint64_t m_addr;
