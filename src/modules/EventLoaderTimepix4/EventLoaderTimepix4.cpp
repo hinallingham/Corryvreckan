@@ -300,13 +300,17 @@ bool EventLoaderTimepix4::decodeNextWord() {
                             digCompare = compareTupleEq(digColRow, m_colrow);
                         }
                         if(!digCompare) {
-                            //                        LOG(WARNING) << "Time of pixel data: " << correctedTime;
+                            // Known issue of TPX4 data where sometimes 0 tot hits get registered, these should be ignored.
+                            if(m_tot == 0) {
+                                continue;
+                            }
 
                             // correction for VCO frequency
                             if(VCOCorr_) {
                                 LOG(DEBUG) << "Performing VCO time correction";
                                 time = VCOCorrectedTime(time, m_ftoa_rise, m_col, m_row);
                             }
+
                             auto pixel =
                                 std::make_shared<Pixel>(detectorID, m_col, m_row, static_cast<int>(m_fullTot), ToT, time);
                             pixel->setCharge(ToT);
