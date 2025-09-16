@@ -13,8 +13,10 @@
 #define TIMEPIX4EVENTLOADER_H 1
 
 #include <TCanvas.h>
+#include <TFile.h>
 #include <TH1F.h>
 #include <TH2F.h>
+#include <TTree.h>
 #include <filesystem>
 #include <queue>
 #include <stdio.h>
@@ -89,6 +91,8 @@ namespace corryvreckan {
         std::string m_inputDirectory;
         std::filesystem::path m_inputPath;
         double ref_clock_frequency_;
+        bool calculate_VCO_;
+        uint16_t VCO_min_hit_;
 
         // data information
         heartbeatData m_hbData;
@@ -127,6 +131,13 @@ namespace corryvreckan {
         // heartbeat tdc (~25n | 1/40.08 MHz^-1)
         // fine tdc (~1.56ns | 1/(16 * 40.08 MHz) | 1/641.28 MHz^-1)
         // ultrafine tdc (~195 ps | 1/(8 * 16 * 40.08 MHz) | 1/(8 * 641.28) MHz^-1)
+
+        // standard vco frequency is 640 MHz
+        // however there can be corrections to this
+        // if it runs faster then it counts up too quickly meaning it needs to be corrected downwards
+        std::map<std::pair<std::string, uint32_t>, double> VCO_frequency_;
+        std::map<std::pair<std::string, uint32_t>, double> VCO_0_16__31_;
+        std::map<std::pair<std::string, uint32_t>, double> VCO_1__15_;
 
         // location of the digital pixels in the matrix for filtering
         std::tuple<uint32_t, uint32_t> m_digColRow[8] = {
@@ -233,6 +244,16 @@ namespace corryvreckan {
 
         // corrects the measured time according to the offset given in the geometry file for the detector
         long double offsetCorrectedTime(long double time);
+
+        // Perform VCO calibration
+        void calculate_VCO_calibration();
+
+        // Load correction of parameters
+        // Read in VCO calibration
+        void loadVCOCalibration(std::filesystem::path path);
+
+        // corrects the measured time according to the true VCO frequency
+        long double VCOCorrectedTime(long double time, uint64_t ftoa_rise, uint32_t col, uint32_t row);
     };
 } // namespace corryvreckan
 #endif // Timepix4EVENTLOADER_H

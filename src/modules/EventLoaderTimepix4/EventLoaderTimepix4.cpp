@@ -29,12 +29,17 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     : Module(config, detector), m_detector(detector), m_currentEvent(0) {
     config_.setDefault<size_t>("buffer_depth", 10000);
     config_.setDefault<double>("ref_clock_frequency", 40.08);
+    config_.setDefault<bool>("calculate_VCO", false);
+    config_.setDefault<uint16_t>("VCO_min_hit", 3000);
+
     m_buffer_depth = config_.get<size_t>("buffer_depth");
 
     // Take input directory from global parameters
     m_inputDirectory = config_.getPath("input_directory");
     m_inputPath = config_.getPath("input_directory");
     ref_clock_frequency_ = config_.get<double>("ref_clock_frequency");
+    VCO_min_hit_ = config_.get<uint16_t>("VCO_min_hit");
+    calculate_VCO_ = config_.get<bool>("calculate_VCO");
 }
 
 void EventLoaderTimepix4::initialize() {
@@ -277,6 +282,7 @@ bool EventLoaderTimepix4::decodeNextWord() {
                     if(!m_unsynced[m_fIndex]) {
                         m_col = std::get<0>(m_colrow);
                         m_row = std::get<1>(m_colrow);
+                        uint32_t colRow = (m_col << 9) | m_row;
                         long double time =
                             static_cast<long double>(m_fullToa) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // time in ns
                         double ToT =
@@ -311,6 +317,14 @@ bool EventLoaderTimepix4::decodeNextWord() {
                             hUfToAStop->Fill(static_cast<double>(m_uftoa_stop));
 
                             hPileUp->Fill(static_cast<double>(m_pileup));
+
+                            if(calculate_VCO_) {
+                                std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), colRow);
+                                if(m_ftoa_rise == 0 || m_ftoa_rise > 15)
+                                    VCO_0_16__31_[vcoID]++;
+                                else
+                                    VCO_1__15_[vcoID]++;
+                            }
                         }
                     }
 
@@ -517,12 +531,6 @@ void EventLoaderTimepix4::fillBuffer() {
     }
 }
 
-// offset correction of time values using time defined in the geometry |
-long double EventLoaderTimepix4::offsetCorrectedTime(long double time) {
-    long double correctedTime = time + m_detector->timeOffset();
-    return correctedTime;
-}
-
 // Function to load data for a given device, into the relevant container
 bool EventLoaderTimepix4::loadData(const std::shared_ptr<Clipboard>& clipboard, PixelVector& devicedata) {
 
@@ -567,4 +575,70 @@ bool EventLoaderTimepix4::loadData(const std::shared_ptr<Clipboard>& clipboard, 
     // Count events:
     m_currentEvent++;
     return true;
+}
+
+// offset correction of time values using time defined in the geometry |
+long double EventLoaderTimepix4::offsetCorrectedTime(long double time) {
+    long double correctedTime = time + m_detector->timeOffset();
+    return correctedTime;
+}
+
+void EventLoaderTimepix4::calculate_VCO_calibration() {
+    uint col, row;
+    double VCO_frequency = 16 * ref_clock_frequency_;
+    TTree* VCO_tree = new TTree("VCO_tree", "VCO_tree");
+    VCO_tree->Branch("col", &col);
+    VCO_tree->Branch("row", &row);
+    VCO_tree->Branch("VCO_frequency", &VCO_frequency);
+    for(auto const& [key, val] : VCO_0_16__31_) {
+        col = key.second >> 9;
+        row = key.second & 0x1ff;
+        if((VCO_0_16__31_[key] + VCO_1__15_[key]) > VCO_min_hit_) {
+            VCO_frequency = ((VCO_0_16__31_[key] / (VCO_1__15_[key] / 15)) + 15) * (640 / 16);
+            VCO_tree->Fill();
+        }
+    }
+}
+
+void EventLoaderTimepix4::loadVCOCalibration(std::filesystem::path entry) {
+    if(entry.extension() == ".root") {
+        TFile* VCOTreeFile = TFile::Open(entry.string().c_str());
+        TTree* dataTree;
+        // This check is basically just for backwards compatibility with the experimental version used by the DESY testbeam
+        // sensor. They have it in a separate file
+        std::string tree_name = "EventLoaderTimepix4/" + m_detector->getName() + "/VCO_tree";
+        VCOTreeFile->GetObject(tree_name.c_str(), dataTree);
+        if(dataTree == nullptr) {
+            LOG(WARNING) << "Root file " << entry << " does not contain VCO_tree. Skipping file";
+            return;
+        }
+        LOG(INFO) << "Found VCO correction data in " << entry << " for " << m_detector->getName();
+        uint row, col;
+        double VCO_frequency;
+        dataTree->SetBranchAddress("row", &row);
+        dataTree->SetBranchAddress("col", &col);
+        dataTree->SetBranchAddress("VCO_frequency", &VCO_frequency);
+        long int nEntrees = dataTree->GetEntries();
+        for(uint i = 0; i < nEntrees; ++i) {
+            dataTree->GetEntry(i);
+            uint32_t colRow = (col << 9) | row;
+            std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), colRow);
+            VCO_frequency_[vcoID] = VCO_frequency;
+        }
+    }
+}
+
+// corrects the measured time according to the true VCO frequency
+long double EventLoaderTimepix4::VCOCorrectedTime(long double time, uint64_t ftoa_rise, uint32_t col, uint32_t row) {
+    double f_VCO = ref_clock_frequency_ * 16; // baseline vco frequency
+    uint32_t colRow = (col << 9) | row;
+    std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), colRow);
+    long double correctedTime = time;
+    if(VCO_frequency_.count(vcoID) > 0) {
+        correctedTime = time - static_cast<double>(ftoa_rise) * ((1 / VCO_frequency_[vcoID]) - (1 / f_VCO));
+    }
+    if(time - correctedTime != 0)
+        LOG(TRACE) << "VCO correction | Old time = " << time << " | New time = " << correctedTime
+                   << " time diff = " << time - correctedTime;
+    return correctedTime;
 }
