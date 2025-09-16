@@ -332,6 +332,7 @@ bool EventLoaderTimepix4::decodeNextWord() {
                             static_cast<long double>(m_fullToa) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // time in ns
                         double ToT =
                             static_cast<double>(m_fullTot) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // tot in ns
+                        time = offsetCorrectedTime(time);
                         // Filtering out digital pixel data
                         bool digCompare = false;
                         for(const auto& digColRow : m_digColRow) {
