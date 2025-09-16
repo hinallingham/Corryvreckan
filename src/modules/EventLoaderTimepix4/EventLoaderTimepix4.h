@@ -142,6 +142,14 @@ namespace corryvreckan {
         bool VCOCorr_ = false;
         std::filesystem::path VCOCalibPath_;
 
+        bool twCorr_ = false;
+        std::filesystem::path TimeWalkCorrectionPath_;
+
+        std::unique_ptr<TFormula> timewalk_function_;
+        std::map<std::pair<std::string, uint32_t>, std::vector<double>> tw_params_;
+        std::map<std::string, bool> w_tw_params_;
+        bool globalTimewalk_;
+
         // location of the digital pixels in the matrix for filtering
         std::tuple<uint32_t, uint32_t> m_digColRow[8] = {
             {0, 0}, {4, 1}, {441, 2}, {445, 3}, {2, 508}, {6, 509}, {443, 510}, {447, 511}};
@@ -257,6 +265,12 @@ namespace corryvreckan {
 
         // corrects the measured time according to the true VCO frequency
         long double VCOCorrectedTime(long double time, uint64_t ftoa_rise, uint32_t col, uint32_t row);
+
+        // Read in timewalk correction
+        void loadTimeWalkCorrection(std::filesystem::path path);
+
+        // timewalk correction of time values | time[ns], charge[e-/ns]
+        long double twCorrectedTime(long double time, double charge, uint64_t col, uint64_t row);
     };
 } // namespace corryvreckan
 #endif // Timepix4EVENTLOADER_H

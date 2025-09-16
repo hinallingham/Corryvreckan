@@ -311,6 +311,14 @@ bool EventLoaderTimepix4::decodeNextWord() {
                                 time = VCOCorrectedTime(time, m_ftoa_rise, m_col, m_row);
                             }
 
+                            // correction for timewalk
+                            if(twCorr_ && w_tw_params_[m_detector->getName()]) {
+                                LOG(DEBUG) << "Performing timewalk correction";
+                                LOG(TRACE) << "Before correction " << time;
+                                time = twCorrectedTime(time, ToT, m_col, m_row);
+                                LOG(TRACE) << "After correction " << time;
+                            }
+
                             auto pixel =
                                 std::make_shared<Pixel>(detectorID, m_col, m_row, static_cast<int>(m_fullTot), ToT, time);
                             pixel->setCharge(ToT);
@@ -657,5 +665,97 @@ long double EventLoaderTimepix4::VCOCorrectedTime(long double time, uint64_t fto
     if(time - correctedTime != 0)
         LOG(TRACE) << "VCO correction | Old time = " << time << " | New time = " << correctedTime
                    << " time diff = " << time - correctedTime;
+    return correctedTime;
+}
+
+// loads in a timewalk correction file.
+void EventLoaderTimepix4::loadTimeWalkCorrection(std::filesystem::path entry) {
+    TFile* TWTreeFile = TFile::Open(entry.string().c_str());
+    TTree* dataTree;
+    TWTreeFile->GetObject("TWTree", dataTree);
+    // If it is instead a new file expected in AnalysisTiming then loop through subdirectories and grab the right tree
+    if(dataTree == nullptr) {
+        TDirectory* analysis_timing_dir = static_cast<TDirectory*>(TWTreeFile->Get("AnalysisTiming"));
+        if(!analysis_timing_dir) {
+            LOG(WARNING) << "TDirectory AnalysisTiming does not exist in file. Skipping file";
+            return;
+        }
+        TDirectory* detector_dir = static_cast<TDirectory*>(analysis_timing_dir->Get(m_detector->getName().c_str()));
+        if(!detector_dir) {
+            LOG(WARNING) << "TDirectory " << m_detector->getName() << " does not exist in subfolder AnalysisTiming";
+            return;
+        }
+        detector_dir->GetObject("timewalk_tree", dataTree);
+    }
+    if(dataTree == nullptr) {
+        LOG(WARNING) << "Root file " << entry << " does not contain timewalk_tree or TWTree. Skipping file";
+        return;
+    }
+    LOG(INFO) << "Found timewalk correction data in " << entry << " for " << m_detector->getName();
+    long int nEntrees = dataTree->GetEntries();
+    double chi2ndf;
+    std::vector<double>* tw_params = nullptr;
+    int row, col;
+    std::string* deviceName = nullptr;
+    std::string* tw_model = nullptr;
+    dataTree->SetBranchAddress("row", &row);
+    dataTree->SetBranchAddress("col", &col);
+    dataTree->SetBranchAddress("params", &tw_params);
+    dataTree->SetBranchAddress("chi2ndf", &chi2ndf);
+    dataTree->SetBranchAddress("deviceName", &deviceName);
+    dataTree->SetBranchAddress("timewalk_function", &tw_model);
+    dataTree->GetEntry(0);
+    std::vector<double> global_tw_params = *tw_params;
+    double global_chi2ndf = chi2ndf;
+    timewalk_function_ = std::make_unique<TFormula>("timewalk_function", tw_model->c_str());
+
+    if(*deviceName != m_detector->getName()) {
+        LOG(WARNING) << "Wrong device, skipping";
+        return;
+    }
+    w_tw_params_[m_detector->getName()] = true;
+    auto cols = m_detector->nPixels().x();
+    auto rows = m_detector->nPixels().y();
+    // First writes the global timewalk parameter corrections for each pixel
+    for(col = 0; col < cols; col++) {
+        for(row = 0; row < rows; row++) {
+            uint32_t colRow = static_cast<uint>(col) << 9 | static_cast<uint>(row);
+            std::pair<std::string, uint32_t> twID = std::make_pair(m_detector->getName(), colRow);
+            tw_params_[twID] = global_tw_params;
+            LOG(DEBUG) << "Global timewalk fit chi2ndf " << global_chi2ndf;
+        }
+    }
+    // If local corrections are chosen then those select few will be overwritten.
+    if(!globalTimewalk_) {
+        LOG(INFO) << "Using per pixel timewalk parameters for valid pixels";
+        for(long int i = 1; i < nEntrees; ++i) { // skip first entry as it is the global parameter
+            dataTree->GetEntry(i);
+            uint32_t colRow = static_cast<uint>(col) << 9 | static_cast<uint>(row);
+            std::pair<std::string, uint32_t> twID = std::make_pair(m_detector->getName(), colRow);
+            // a/((q+b)^d)+c
+            // only overwrite the global timewalk parameter if the per pixel fit was fine
+            if(chi2ndf < 100) {
+                tw_params_[twID] = *tw_params;
+                LOG(DEBUG) << "Using per pixel timewalk parameters for x " << col << " y " << row;
+            }
+        }
+    }
+}
+
+// timewalk correction of time values | time[ns], ToT[ns]
+long double EventLoaderTimepix4::twCorrectedTime(long double time, double charge, uint64_t col, uint64_t row) {
+    // a/(q+b)^d)+c
+    uint64_t colRow = (col << 9) | row;
+    std::pair<std::string, uint64_t> twID = std::make_pair(m_detector->getName(), colRow);
+    int i = 0;
+    for(auto const& par : tw_params_[twID]) {
+        timewalk_function_->SetParameter(i, par);
+        i++;
+    }
+    long double correctedTime = time + timewalk_function_->Eval(charge);
+    if(time != correctedTime) {
+        LOG(DEBUG) << "Time difference from correction for pixel col " << col << " and row " << row << " is "
+                   << time - correctedTime;
+    }
     return correctedTime;
 }
