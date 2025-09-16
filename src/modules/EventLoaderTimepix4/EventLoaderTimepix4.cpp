@@ -127,6 +127,13 @@ void EventLoaderTimepix4::initialize() {
         if(new_file->is_open()) {
             LOG(INFO) << "Opened data file for " << m_detector->getName() << ": " << filename;
 
+            // if VCO correction is enabled
+            if(VCOCorr_) {
+                // checking if the folder contains a correct calib for the corresponding detector file
+                loadVCOCalibration(VCOCalibPath_);
+                LOG(INFO) << "Found VCO calibration for " << m_detector->getName();
+            }
+
             // The header is repeated in every new data file, thus skip it for all.
             uint64_t headerID;
 
