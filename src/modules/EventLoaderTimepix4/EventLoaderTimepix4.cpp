@@ -275,32 +275,31 @@ bool EventLoaderTimepix4::decodeNextWord() {
                 if(decodePacket(m_dataPacket)) {
                     LOG(TRACE) << "Found pixel data!";
                     if(!m_unsynced[m_fIndex]) {
-
+                        m_col = std::get<0>(m_colrow);
+                        m_row = std::get<1>(m_colrow);
+                        long double time =
+                            static_cast<long double>(m_fullToa) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // time in ns
+                        double ToT =
+                            static_cast<double>(m_fullTot) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // tot in ns
                         // Filtering out digital pixel data
                         bool digCompare = false;
                         for(const auto& digColRow : m_digColRow) {
                             digCompare = compareTupleEq(digColRow, m_colrow);
                         }
                         if(!digCompare) {
-                            uint32_t col = std::get<0>(m_colrow);
-                            uint32_t row = std::get<1>(m_colrow);
-                            long double correctedTime = static_cast<long double>(m_fullToa) * 1 /
-                                                        (8 * 16 * ref_clock_frequency_ * 1E-3); // time in ns
-                            double correctedToT =
-                                static_cast<double>(m_fullTot) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // tot in ns
                             //                        LOG(WARNING) << "Time of pixel data: " << correctedTime;
-                            auto pixel = std::make_shared<Pixel>(
-                                detectorID, col, row, static_cast<int>(m_fullTot), correctedToT, correctedTime);
-                            pixel->setCharge(correctedToT);
+                            auto pixel =
+                                std::make_shared<Pixel>(detectorID, m_col, m_row, static_cast<int>(m_fullTot), ToT, time);
+                            pixel->setCharge(ToT);
                             sorted_pixels_.push(pixel);
 
                             // Filling of histograms
-                            hHitMap->Fill(col, row);
-                            hHitTime->Fill(static_cast<double>(Units::convert(correctedTime, "s")));
+                            hHitMap->Fill(m_col, m_row);
+                            hHitTime->Fill(static_cast<double>(Units::convert(time, "s")));
 
                             hRawToT->Fill(static_cast<double>(m_tot));
                             hRawFullToT->Fill(static_cast<double>(m_fullTot));
-                            hToT->Fill(correctedToT);
+                            hToT->Fill(ToT);
 
                             hRawToA->Fill(m_toa);
                             hRawExtendedToA->Fill(static_cast<double>(m_ext_toa));
@@ -516,6 +515,12 @@ void EventLoaderTimepix4::fillBuffer() {
             break;
         }
     }
+}
+
+// offset correction of time values using time defined in the geometry |
+long double EventLoaderTimepix4::offsetCorrectedTime(long double time) {
+    long double correctedTime = time + m_detector->timeOffset();
+    return correctedTime;
 }
 
 // Function to load data for a given device, into the relevant container

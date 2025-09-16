@@ -120,6 +120,7 @@ namespace corryvreckan {
 
         // decoded column and row value
         std::tuple<uint32_t, uint32_t> m_colrow;
+        uint32_t m_col, m_row;
 
         // conversion factor from:
         // ref_clock_frequency typically equals 40.08 MHz but can also be 40 MHz
@@ -229,6 +230,9 @@ namespace corryvreckan {
         uint64_t uftoaBin[16] = {4, 5, 8, 6, 8, 8, 8, 7, 3, 8, 8, 8, 2, 8, 1, 0};
         uint64_t UftoaStart(uint64_t value) { return uftoaBin[value >> 26 & 0x000F]; }
         uint64_t UftoaStop(uint64_t value) { return uftoaBin[value >> 22 & 0x000F]; }
+
+        // corrects the measured time according to the offset given in the geometry file for the detector
+        long double offsetCorrectedTime(long double time);
     };
 } // namespace corryvreckan
 #endif // Timepix4EVENTLOADER_H
