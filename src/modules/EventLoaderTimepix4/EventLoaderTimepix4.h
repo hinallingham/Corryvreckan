@@ -172,10 +172,8 @@ namespace corryvreckan {
         // location of the digital pixels in the matrix for filtering
         std::tuple<uint32_t, uint32_t> m_digColRow[8] = {
             {0, 0}, {4, 1}, {441, 2}, {445, 3}, {2, 508}, {6, 509}, {443, 510}, {447, 511}};
-        bool digitalPix_;
-        uint16_t dCol_;
-        uint16_t dRow_;
-        std::string digTimepix_;
+        std::vector<std::tuple<uint32_t, uint32_t>> digital_pixels_;
+        std::vector<std::string> digital_timepix_;
         bool digitalReadout_ = false;
         uint32_t trigID_{0};
 

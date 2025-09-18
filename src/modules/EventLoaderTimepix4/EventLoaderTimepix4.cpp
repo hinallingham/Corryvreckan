@@ -31,8 +31,6 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     config_.setDefault<double>("ref_clock_frequency", 40.08);
     config_.setDefault<bool>("calculate_VCO", false);
     config_.setDefault<uint16_t>("VCO_min_hit", 3000);
-    config_.setDefault<uint16_t>("digital_Pixels", 0);
-    config_.setDefault<std::string>("digital_timepix", "Timepix4_0");
 
     m_buffer_depth = config_.get<size_t>("buffer_depth");
 
@@ -42,7 +40,7 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     ref_clock_frequency_ = config_.get<double>("ref_clock_frequency");
     VCO_min_hit_ = config_.get<uint16_t>("VCO_min_hit");
     calculate_VCO_ = config_.get<bool>("calculate_VCO");
-    digTimepix_ = config_.get<std::string>("digital_timepix");
+    digital_timepix_ = config_.getArray<std::string>("digital_timepix");
 
     // calibration and correction paths
     if(config_.has("vco_calibration_path")) {
@@ -59,12 +57,16 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
 
     // if readout from digital pixels is enabled, check which digital pixel should be chosen and read this into the triggers.
     if(config_.has("digital_Pixels")) {
-        digitalPix_ = config_.get<bool>("digital_Pixels");
-        if(digitalPix_) {
-            dRow_ = config_.get<bool>("d_row");
-            dCol_ = config_.get<bool>("d_col");
-            LOG(STATUS) << "Reading digital pixel data of col " << dCol_ << " and row " << dRow_
-                        << " into event trigger data.";
+        std::vector<uint16_t> dig_pixels = config_.getArray<uint16_t>("digital_Pixels");
+        if(digital_pixels_.size() > 1) {
+            LOG(STATUS) << "Reading digital pixel data of col/row";
+            for(uint i = 0; i < dig_pixels.size() / 2; i++) {
+                LOG(STATUS) << dig_pixels[2 * i] << "/" << dig_pixels[2 * i + 1];
+                digital_pixels_.push_back(std::make_tuple(dig_pixels[2 * i], dig_pixels[2 * i + 1]));
+            }
+            LOG(STATUS) << " into event trigger data.";
+        } else {
+            LOG(ERROR) << "Expecting a col row col row format for digital pixels!";
         }
     }
 }
@@ -99,7 +101,9 @@ void EventLoaderTimepix4::initialize() {
         for(const auto& tpxDataPath : std::filesystem::directory_iterator(fentry)) {
             // Check if file has extension .dat if so this will be read, otherwise not
             if(tpxDataPath.path().extension() == ".dat") {
-                LOG(INFO) << "Enqueuing data file for " << m_detector->getName() << " : " << tpxDataPath.path();
+                LOG(DEBUG) << "Enqueuing data file for " << m_detector->getName() << " : " << tpxDataPath.path();
+                LOG(DEBUG) << "Detector " << m_detector->getName() << " has an offset of " << m_detector->timeOffset()
+                           << " ns";
                 detector_files.push_back(tpxDataPath.path());
             }
         }
@@ -120,6 +124,9 @@ void EventLoaderTimepix4::initialize() {
         };
         return std::stoi(get_serial(a)) < std::stoi(get_serial(b));
     });
+
+    TDirectory* baseDir = gDirectory;
+
     // Open them:
     for(auto& filename : detector_files) {
 
@@ -142,7 +149,6 @@ void EventLoaderTimepix4::initialize() {
 
             // The header is repeated in every new data file, thus skip it for all.
             uint64_t headerID;
-
             if(!new_file->read(reinterpret_cast<char*>(&headerID), sizeof headerID)) {
                 throw ModuleError("Cannot read header ID for " + m_detector->getName() + " in file " + filename);
             }
@@ -164,6 +170,9 @@ void EventLoaderTimepix4::initialize() {
 
     // Set the file iterator to the first file for every detector:
     m_file_iterator = m_files.begin();
+
+    // moving to base directory for root plot generation
+    baseDir->cd();
 
     // Make debugging plots
     // Hit time (in s)
@@ -212,6 +221,59 @@ void EventLoaderTimepix4::initialize() {
     // Pixel Pileup
     title = m_detector->getName() + " PileUp; Pileup; # entries";
     hPileUp = new TH1F("PileUp", title.c_str(), 2, -0.5, 1.5);
+
+    // Digital Pixel Version of the above histograms
+
+    // time
+    title = m_detector->getName() + " DigitalHitTime; digTime [s]; # entries";
+    hDigitalHitTime = new TH1F("DigitalHitTime", title.c_str(), 1000, -0.5, 999.5);
+
+    // Hit map
+    title = m_detector->getName() + " DigitalHitMap;x [px];y [px];# entries";
+    hDigitalHitMap = new TH2F("DigitalhitMap",
+                              title.c_str(),
+                              m_detector->nPixels().X(),
+                              -0.5,
+                              m_detector->nPixels().X() - 0.5,
+                              m_detector->nPixels().Y(),
+                              -0.5,
+                              m_detector->nPixels().Y() - 0.5);
+
+    // ToA
+    title = m_detector->getName() + " DigitalRawToA; ToA; # entries";
+    hDigitalRawToA = new TH1F("DigitalRawToA", title.c_str(), 1 << 16, -0.5, (1 << 16) - 0.5);
+    title = m_detector->getName() + " DigitalRawExtendedToA; Raw Extended ToA [25 ns]; # entries";
+    hDigitalRawExtendedToA = new TH1F("DigitalRawExtendedToA", title.c_str(), 1000, 0, 1E10);
+    title = m_detector->getName() + " DigitalRawFullToA; Raw Full ToA [~195 ps]; # entries";
+    hDigitalRawFullToA = new TH1F("DigitalRawFullToA", title.c_str(), 1000, 0, 1E12);
+
+    // fToA
+    title = m_detector->getName() + " DigitalfToA_rise; fToA_rise; # entries";
+    hDigitalFToARise = new TH1F("DigitalfToA_rise", title.c_str(), 1 << 5, -0.5, (1 << 5) - 0.5);
+    title = m_detector->getName() + " DigitalfToA_fall; fToA_fall; # entries";
+    hDigitalFToAFall = new TH1F("DigitalfToA_fall", title.c_str(), 1 << 5, -0.5, (1 << 5) - 0.5);
+
+    // ufToA
+    title = m_detector->getName() + " DigitalufToA_stop; ufToA_stop; # entries";
+    hDigitalUfToAStop = new TH1F("DigitalufToA_stop", title.c_str(), 1 << 4, -0.5, (1 << 4) - 0.5);
+    title = m_detector->getName() + " DigitalufToA_start; ufToA_start; # entries";
+    hDigitalUfToAStart = new TH1F("DigitalufToA_start", title.c_str(), 1 << 4, -0.5, (1 << 4) - 0.5);
+
+    // ToT
+    title = m_detector->getName() + " DigitalrawToT; Raw ToT [25 ns]; # entries";
+    hDigitalRawToT = new TH1F("DigitalrawToT", title.c_str(), 1000, -0.5, 999.5);
+    title = m_detector->getName() + " DigitalrawFullToT; Raw Full ToT [~195 ps]; # entries";
+    hDigitalRawFullToT = new TH1F("DigitalrawFullToT", title.c_str(), 1000, -0.5, 99999.5);
+    title = m_detector->getName() + " DigitalToT; ToT [ns]; # entries";
+    hDigitalToT = new TH1F("DigitalToT", title.c_str(), 1000, -0.5, 99999.5 * 1 / (8 * 640e-3));
+
+    // Pixel Pileup
+    title = m_detector->getName() + " DigitalPileUp; Pileup; # entries";
+    hDigitalPileUp = new TH1F("DigitalPileUp", title.c_str(), 2, -0.5, 1.5);
+
+    if(std::find(digital_timepix_.begin(), digital_timepix_.end(), m_detector->getName()) != digital_timepix_.end()) {
+        digitalReadout_ = true;
+    }
 }
 
 StatusCode EventLoaderTimepix4::run(const std::shared_ptr<Clipboard>& clipboard) {
@@ -219,11 +281,6 @@ StatusCode EventLoaderTimepix4::run(const std::shared_ptr<Clipboard>& clipboard)
     // This will loop through each timepix4 registered, and load data from each of them. This can
     // be done in one of two ways: by taking all data in the time interval (t,t+delta), or by
     // loading a fixed number of pixels (ie. 2000 at a time)
-
-    if(m_detector->getType() == "tpx4digipix")
-        digitalReadout_ = true;
-    else
-        digitalReadout_ = false;
 
     // Check if event frame is defined:
     auto event = clipboard->getEvent();
@@ -335,40 +392,31 @@ bool EventLoaderTimepix4::decodeNextWord() {
                         time = offsetCorrectedTime(time);
                         // Filtering out digital pixel data
                         bool digCompare = false;
-                        for(const auto& digColRow : m_digColRow) {
+                        for(const auto& digColRow : digital_pixels_) {
                             digCompare = compareTupleEq(digColRow, m_colrow);
-                            if(digCompare) {
-                                if(!digitalPix_ || !digitalReadout_) { // if digital readout is disabled or the chosen chip
-                                    // is not correct then no data is read in.
-                                    LOG(DEBUG) << "Pixel data from digital pixel array! Not added to pixel clipboard!";
-                                    break;
-                                } else {
-                                    if(m_col == dCol_ && m_row == dRow_) {
-                                        auto trig = std::make_shared<TimerSignal>(detectorID, time, TimerType::TRIGGER);
-                                        std::string tag = "DigitalPixel_c" + std::to_string(m_col) + "_r" +
-                                                          std::to_string(m_row) + "_" + m_detector->getName();
-                                        trig->setTag(tag);
-                                        sorted_triggers_.push(trig);
-                                        hDigitalHitTime->Fill(static_cast<double>(Units::convert(time, "s")));
-                                        hDigitalHitMap->Fill(m_col, m_row);
-                                        hDigitalRawToT->Fill(static_cast<double>(m_tot));
-                                        hDigitalRawFullToT->Fill(static_cast<double>(m_fullTot));
-                                        hDigitalToT->Fill(ToT);
-                                        hDigitalRawToA->Fill(m_toa);
-                                        hDigitalRawExtendedToA->Fill(static_cast<double>(m_ext_toa));
-                                        hDigitalRawFullToA->Fill(static_cast<double>(m_fullToa));
-                                        hDigitalFToAFall->Fill(static_cast<double>(m_ftoa_fall));
-                                        hDigitalFToARise->Fill(static_cast<double>(m_ftoa_rise));
-                                        hDigitalUfToAStart->Fill(static_cast<double>(m_uftoa_start));
-                                        hDigitalUfToAStop->Fill(static_cast<double>(m_uftoa_stop));
+                            if(digCompare && digitalReadout_) {
+                                auto trig = std::make_shared<TimerSignal>(detectorID, time, TimerType::TRIGGER);
+                                std::string tag = "DigitalPixel_c" + std::to_string(m_col) + "_r" + std::to_string(m_row) +
+                                                  "_" + m_detector->getName();
+                                trig->setTag(tag);
+                                sorted_triggers_.push(trig);
+                                hDigitalHitTime->Fill(static_cast<double>(Units::convert(time, "s")));
+                                hDigitalHitMap->Fill(m_col, m_row);
+                                hDigitalRawToT->Fill(static_cast<double>(m_tot));
+                                hDigitalRawFullToT->Fill(static_cast<double>(m_fullTot));
+                                hDigitalToT->Fill(ToT);
+                                hDigitalRawToA->Fill(m_toa);
+                                hDigitalRawExtendedToA->Fill(static_cast<double>(m_ext_toa));
+                                hDigitalRawFullToA->Fill(static_cast<double>(m_fullToa));
+                                hDigitalFToAFall->Fill(static_cast<double>(m_ftoa_fall));
+                                hDigitalFToARise->Fill(static_cast<double>(m_ftoa_rise));
+                                hDigitalUfToAStart->Fill(static_cast<double>(m_uftoa_start));
+                                hDigitalUfToAStop->Fill(static_cast<double>(m_uftoa_stop));
 
-                                        hDigitalPileUp->Fill(static_cast<double>(m_pileup));
+                                hDigitalPileUp->Fill(static_cast<double>(m_pileup));
 
-                                        LOG(DEBUG)
-                                            << "Pixel data from chosen digital pixel array to be added to event trigger!";
-                                        break;
-                                    }
-                                }
+                                LOG(DEBUG) << "Pixel data from chosen digital pixel array to be added to event trigger!";
+                                break;
                             }
                         }
                         if(!digCompare) {
