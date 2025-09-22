@@ -170,8 +170,8 @@ namespace corryvreckan {
         bool globalTimewalk_;
 
         // location of the digital pixels in the matrix for filtering
-        std::tuple<uint32_t, uint32_t> m_digColRow[8] = {
-            {0, 0}, {4, 1}, {441, 2}, {445, 3}, {2, 508}, {6, 509}, {443, 510}, {447, 511}};
+        std::map<uint32_t, std::vector<std::tuple<uint32_t, uint32_t>>> m_digColRow;
+        //  {0, 0}, {4, 1}, {441, 2}, {445, 3}, {2, 508}, {6, 509}, {443, 510}, {447, 511}};
         std::vector<std::tuple<uint32_t, uint32_t>> digital_pixels_;
         std::vector<std::string> digital_timepix_;
         bool digitalReadout_ = false;
