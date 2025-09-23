@@ -170,7 +170,7 @@ namespace corryvreckan {
         bool globalTimewalk_;
 
         // location of the digital pixels in the matrix for filtering
-        std::map<uint32_t, std::vector<std::tuple<uint32_t, uint32_t>>> m_digColRow;
+        std::map<uint32_t, std::vector<uint32_t>> m_digColRow;
         //  {0, 0}, {4, 1}, {441, 2}, {445, 3}, {2, 508}, {6, 509}, {443, 510}, {447, 511}};
         std::vector<std::tuple<uint32_t, uint32_t>> digital_pixels_;
         std::vector<std::string> digital_timepix_;
@@ -217,9 +217,6 @@ namespace corryvreckan {
         // decodes the row and column position from the address dat etc. Taken from spidr4tools
         std::tuple<uint32_t, uint32_t>
         decodeColRow(uint64_t pix, uint64_t sPix, uint64_t spixgrp, uint64_t header, bool top);
-
-        // compares whether the tuple is part of the digital pixel array
-        bool compareTupleEq(std::tuple<uint32_t, uint32_t> tuple1, std::tuple<uint32_t, uint32_t> tuple2);
 
         // switches the file iterator from one to the next
         std::tuple<uint, std::vector<std::unique_ptr<std::ifstream>>::iterator>

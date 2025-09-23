@@ -363,45 +363,40 @@ bool EventLoaderTimepix4::decodeNextWord() {
         }
         // Plaintext storing of which pixels are digital pixels
         if(contentID == 0xc) {
+            LOG(TRACE) << "Reading digital pixel cleartext information";
             std::string text(reinterpret_cast<char*>(m_dataBuffer.data()), contentSize);
             std::stringstream iss(text);
             std::string line;
             while(std::getline(iss, line)) {
-                // removing null character present at the end of the line used for padding
+                // removing null character present at the end of the line used for byte padding
                 while(!line.empty() && line.back() == '\0') {
                     line.pop_back();
                 }
-                LOG(WARNING) << line;
+                if(line.empty())
+                    continue;
+                LOG(DEBUG) << "Digital pixel line: " << line;
+                std::stringstream iss2 = std::stringstream(line);
                 uint32_t input, col, row;
-                iss >> input;
-                LOG(WARNING) << "#1 " << input;
-                iss >> input;
-                LOG(WARNING) << "#2 " << input;
-                iss >> input;
-                LOG(WARNING) << "#3 " << input;
-                iss >> input;
-                LOG(WARNING) << "#4 " << input;
-                iss >> input;
-                LOG(WARNING) << "#5 " << input;
-                // if (!(iss >> input) || input > 3) LOG(ERROR) << "Invalid digital pixel input " << input;
-                while(iss >> col >> row) {
-                    std::tuple<uint32_t, uint32_t> colRow;
-                    LOG(WARNING) << col << " " << row;
+                if(!(iss2 >> input) || input > 3)
+                    LOG(ERROR) << "Invalid digital pixel input ";
+                while(iss2 >> col >> row) {
+                    uint32_t colRow = (col << 9) | row;
                     auto it = std::find(m_digColRow[input].begin(), m_digColRow[input].end(), colRow);
-                    if(it == m_digColRow[input].end())
+                    if(it == m_digColRow[input].end()) {
                         m_digColRow[input].push_back(colRow);
+                    }
                 }
             }
-            LOG(WARNING) << "Found the following amount of digital pixels";
+            LOG(INFO) << "Found the following amount of digital pixels";
             for(uint16_t i = 0; i < 4; i++) {
-                LOG(WARNING) << "Input " << i << " = " << m_digColRow[i].size();
+                LOG(INFO) << "Input line " << i << " = " << m_digColRow[i].size();
                 for(uint16_t j = 0; j < m_digColRow[i].size(); j++) {
-                    LOG(WARNING) << "Column " << std::get<0>(m_digColRow[i][j]) << " | Row "
-                                 << std::get<1>(m_digColRow[i][j]);
+                    LOG(INFO) << "Column " << (m_digColRow[i][j] >> 9) << " | Row " << (m_digColRow[i][j] & 0x1FF);
                 }
             }
+        } else {
+            LOG(TRACE) << "User information, skipping!";
         }
-        LOG(TRACE) << "User information, skipping!";
     }
     // Group id 0x0 is timepix4 data (actual pixel/heartbeat data)
     else if(groupID == 0x0) {
@@ -429,11 +424,11 @@ bool EventLoaderTimepix4::decodeNextWord() {
                         double ToT =
                             static_cast<double>(m_fullTot) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // tot in ns
                         time = offsetCorrectedTime(time);
-                        // Filtering out digital pixel data
+                        // Filtering out digital pixel data into their own triggers
                         bool digCompare = false;
                         for(uint16_t dig_input = 0; dig_input < 4; dig_input++) {
                             for(const auto& digColRow : m_digColRow[dig_input]) {
-                                digCompare = compareTupleEq(digColRow, m_colrow);
+                                digCompare = (digColRow == colRow);
                                 if(digCompare) {
                                     auto trig = std::make_shared<TimerSignal>(detectorID, time, TimerType::TRIGGER);
                                     std::string tag = "DigitalPixel_c" + std::to_string(m_col) + "_r" +
@@ -452,9 +447,9 @@ bool EventLoaderTimepix4::decodeNextWord() {
                                     hDigitalFToARise->Fill(static_cast<double>(m_ftoa_rise));
                                     hDigitalUfToAStart->Fill(static_cast<double>(m_uftoa_start));
                                     hDigitalUfToAStop->Fill(static_cast<double>(m_uftoa_stop));
-
                                     hDigitalPileUp->Fill(static_cast<double>(m_pileup));
-                                    LOG(DEBUG) << "Pixel data from chosen digital pixel array to be added to event trigger!";
+                                    LOG(DEBUG)
+                                        << "Pixel data from digital pixel array to be added to detector trigger data!";
                                     break;
                                 }
                             }
@@ -656,15 +651,6 @@ std::tuple<uint32_t, uint32_t> EventLoaderTimepix4::decodeColRow(
     }
 
     return {col, row};
-}
-
-// compares whether the tuple is part of the digital pixel array
-bool EventLoaderTimepix4::compareTupleEq(std::tuple<uint32_t, uint32_t> tuple1, std::tuple<uint32_t, uint32_t> tuple2) {
-    if(std::get<0>(tuple1) == std::get<0>(tuple2) && std::get<1>(tuple1) == std::get<1>(tuple2)) {
-        return true;
-    } else {
-        return false;
-    }
 }
 
 // switches the file iterator from one to the next
