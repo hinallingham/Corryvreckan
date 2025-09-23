@@ -171,6 +171,7 @@ namespace corryvreckan {
 
         // location of the digital pixels in the matrix for filtering
         std::map<uint32_t, std::vector<uint32_t>> m_digColRow;
+        uint32_t trigID_{0};
 
         uint m_fIndex = 0;
 
