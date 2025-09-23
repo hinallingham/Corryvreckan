@@ -40,12 +40,11 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     ref_clock_frequency_ = config_.get<double>("ref_clock_frequency");
     VCO_min_hit_ = config_.get<uint16_t>("VCO_min_hit");
     calculate_VCO_ = config_.get<bool>("calculate_VCO");
-    digital_timepix_ = config_.getArray<std::string>("digital_timepix");
 
     // calibration and correction paths
     if(config_.has("vco_calibration_path")) {
         LOG(STATUS) << "Loading VCO calibration";
-        VCOCalibPath_ = config_.getPath("vco_calibration_path");
+        VCOCalibPath_ = config_.getPath("VCO_calibration_path");
         VCOCorr_ = true;
     }
 
@@ -53,21 +52,6 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
         LOG(STATUS) << "Loading Timewalk correction";
         TimeWalkCorrectionPath_ = config_.getPath("timewalk_correction_path");
         twCorr_ = true;
-    }
-
-    // if readout from digital pixels is enabled, check which digital pixel should be chosen and read this into the triggers.
-    if(config_.has("digital_Pixels")) {
-        std::vector<uint16_t> dig_pixels = config_.getArray<uint16_t>("digital_Pixels");
-        if(digital_pixels_.size() > 1) {
-            LOG(STATUS) << "Reading digital pixel data of col/row";
-            for(uint i = 0; i < dig_pixels.size() / 2; i++) {
-                LOG(STATUS) << dig_pixels[2 * i] << "/" << dig_pixels[2 * i + 1];
-                digital_pixels_.push_back(std::make_tuple(dig_pixels[2 * i], dig_pixels[2 * i + 1]));
-            }
-            LOG(STATUS) << " into event trigger data.";
-        } else {
-            LOG(ERROR) << "Expecting a col row col row format for digital pixels!";
-        }
     }
 }
 
@@ -270,10 +254,6 @@ void EventLoaderTimepix4::initialize() {
     // Pixel Pileup
     title = m_detector->getName() + " DigitalPileUp; Pileup; # entries";
     hDigitalPileUp = new TH1F("DigitalPileUp", title.c_str(), 2, -0.5, 1.5);
-
-    if(std::find(digital_timepix_.begin(), digital_timepix_.end(), m_detector->getName()) != digital_timepix_.end()) {
-        digitalReadout_ = true;
-    }
 }
 
 StatusCode EventLoaderTimepix4::run(const std::shared_ptr<Clipboard>& clipboard) {
@@ -354,7 +334,7 @@ bool EventLoaderTimepix4::decodeNextWord() {
         m_dataBuffer.resize(contentSize / 8);
     }
 
-    // Group id 0x7 is undefined non SPIDR user data added via RC and as such ignored
+    // Group id 0x7 is undefined non SPIDR user data added via RC or information such as digital pixel locations
     if(groupID == 0x7) {
         LOG(TRACE) << "Found user defined data";
         if(!(m_files[m_fIndex])->read(reinterpret_cast<char*>(m_dataBuffer.data()), contentSize)) {
@@ -500,14 +480,13 @@ bool EventLoaderTimepix4::decodeNextWord() {
                             hUfToAStop->Fill(static_cast<double>(m_uftoa_stop));
 
                             hPileUp->Fill(static_cast<double>(m_pileup));
-
-                            if(calculate_VCO_) {
-                                std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), colRow);
-                                if(m_ftoa_rise == 0 || m_ftoa_rise > 15)
-                                    VCO_0_16__31_[vcoID]++;
-                                else
-                                    VCO_1__15_[vcoID]++;
-                            }
+                        }
+                        if(calculate_VCO_) {
+                            std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), colRow);
+                            if(m_ftoa_rise == 0 || m_ftoa_rise > 15)
+                                VCO_0_16__31_[vcoID]++;
+                            else
+                                VCO_1__15_[vcoID]++;
                         }
                     }
 
@@ -527,7 +506,7 @@ bool EventLoaderTimepix4::decodeNextWord() {
             LOG(INFO) << "No more data in current file for " << detectorID;
             return true;
         }
-        LOG(WARNING) << "Other type of data, ignored for now";
+        LOG(DEBUG) << "Other type of data, ignored for now";
     }
     LOG(DEBUG) << "Finished reading event from file " << m_fIndex;
 
