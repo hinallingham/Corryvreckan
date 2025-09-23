@@ -88,6 +88,7 @@ namespace corryvreckan {
         TH1F* hRawFullToA;
         TH1F* hHitTime;
         TH1F* hPileUp;
+        TH1F* hExtendedUfToA;
 
         // ROOT graphs for digital pixels
         TH2F* hDigitalHitMap;
@@ -103,6 +104,7 @@ namespace corryvreckan {
         TH1F* hDigitalRawFullToA;
         TH1F* hDigitalHitTime;
         TH1F* hDigitalPileUp;
+        TH1F* hDigitalExtendedUfToA;
 
         // configuration parameters:
         std::string m_inputDirectory;
@@ -151,12 +153,15 @@ namespace corryvreckan {
         // fine tdc (~1.56ns | 1/(16 * 40.08 MHz) | 1/641.28 MHz^-1)
         // ultrafine tdc (~195 ps | 1/(8 * 16 * 40.08 MHz) | 1/(8 * 641.28) MHz^-1)
 
-        // standard vco frequency is 640 MHz
+        // standard vco frequency is 8*ref_frequency (641.28 MHz)
         // however there can be corrections to this
         // if it runs faster then it counts up too quickly meaning it needs to be corrected downwards
         std::map<std::pair<std::string, uint32_t>, double> VCO_frequency_;
         std::map<std::pair<std::string, uint32_t>, double> VCO_0_16__31_;
         std::map<std::pair<std::string, uint32_t>, double> VCO_1__15_;
+
+        std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_8_120_;
+        std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_all_;
 
         bool VCOCorr_ = false;
         std::filesystem::path VCOCalibPath_;

@@ -30,7 +30,7 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     config_.setDefault<size_t>("buffer_depth", 10000);
     config_.setDefault<double>("ref_clock_frequency", 40.08);
     config_.setDefault<bool>("calculate_VCO", false);
-    config_.setDefault<uint16_t>("VCO_min_hit", 3000);
+    config_.setDefault<uint16_t>("VCO_min_hit", 1000);
 
     m_buffer_depth = config_.get<size_t>("buffer_depth");
 
@@ -206,6 +206,10 @@ void EventLoaderTimepix4::initialize() {
     title = m_detector->getName() + " PileUp; Pileup; # entries";
     hPileUp = new TH1F("PileUp", title.c_str(), 2, -0.5, 1.5);
 
+    // Extended uftoa
+    title = m_detector->getName() + " extended_ufToA; extended_ufToA; # entries";
+    hExtendedUfToA = new TH1F("extended_ufToA", title.c_str(), 1 << 8, -0.5, (1 << 8) - 0.5);
+
     // Digital Pixel Version of the above histograms
 
     // time
@@ -254,6 +258,10 @@ void EventLoaderTimepix4::initialize() {
     // Pixel Pileup
     title = m_detector->getName() + " DigitalPileUp; Pileup; # entries";
     hDigitalPileUp = new TH1F("DigitalPileUp", title.c_str(), 2, -0.5, 1.5);
+
+    // Extended uftoa
+    title = m_detector->getName() + " digital_extended_ufToA; extended_ufToA; # entries";
+    hDigitalExtendedUfToA = new TH1F("digital_extended_ufToA", title.c_str(), 1 << 8, -0.5, (1 << 8) - 0.5);
 }
 
 StatusCode EventLoaderTimepix4::run(const std::shared_ptr<Clipboard>& clipboard) {
@@ -398,6 +406,7 @@ bool EventLoaderTimepix4::decodeNextWord() {
                     if(!m_unsynced[m_fIndex]) {
                         m_col = std::get<0>(m_colrow);
                         m_row = std::get<1>(m_colrow);
+                        uint64_t ext_uftoa = (m_ftoa_rise << 3) + (m_uftoa_start - m_uftoa_stop);
                         uint32_t colRow = (m_col << 9) | m_row;
                         long double time =
                             static_cast<long double>(m_fullToa) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // time in ns
@@ -428,6 +437,7 @@ bool EventLoaderTimepix4::decodeNextWord() {
                                     hDigitalUfToAStart->Fill(static_cast<double>(m_uftoa_start));
                                     hDigitalUfToAStop->Fill(static_cast<double>(m_uftoa_stop));
                                     hDigitalPileUp->Fill(static_cast<double>(m_pileup));
+                                    hDigitalExtendedUfToA->Fill(static_cast<double>(ext_uftoa));
                                     LOG(DEBUG)
                                         << "Pixel data from digital pixel array to be added to detector trigger data!";
                                     break;
@@ -480,9 +490,15 @@ bool EventLoaderTimepix4::decodeNextWord() {
                             hUfToAStop->Fill(static_cast<double>(m_uftoa_stop));
 
                             hPileUp->Fill(static_cast<double>(m_pileup));
+
+                            hExtendedUfToA->Fill(static_cast<double>(ext_uftoa));
                         }
                         if(calculate_VCO_) {
                             std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), colRow);
+                            if(ext_uftoa >= 8 && ext_uftoa < 120) {
+                                uftoa_bins_8_120_[vcoID]++;
+                            }
+                            uftoa_bins_all_[vcoID]++;
                             if(m_ftoa_rise == 0 || m_ftoa_rise > 15)
                                 VCO_0_16__31_[vcoID]++;
                             else
@@ -767,11 +783,25 @@ void EventLoaderTimepix4::calculate_VCO_calibration() {
     VCO_tree->Branch("col", &col);
     VCO_tree->Branch("row", &row);
     VCO_tree->Branch("VCO_frequency", &VCO_frequency);
-    for(auto const& [key, val] : VCO_0_16__31_) {
-        col = key.second >> 9;
-        row = key.second & 0x1ff;
-        if((VCO_0_16__31_[key] + VCO_1__15_[key]) > VCO_min_hit_) {
-            VCO_frequency = ((VCO_0_16__31_[key] / (VCO_1__15_[key] / 15)) + 15) * (640 / 16);
+    //    for(auto const& [key, val] : VCO_0_16__31_) {
+    //        col = key.second >> 9;
+    //        row = key.second & 0x1ff;
+    //        if((VCO_0_16__31_[key] + VCO_1__15_[key]) > VCO_min_hit_) {
+    //            VCO_frequency = ((VCO_0_16__31_[key] / (VCO_1__15_[key] / 15)) + 15) * (640 / 16);
+    //            VCO_tree->Fill();
+    //        }
+    //        else{
+    //            LOG(WARNING) << "Insufficient data for col " << col << " row " << row;
+    //        }
+    //    }
+    for(auto const& [key, val] : uftoa_bins_all_) {
+        if(uftoa_bins_all_[key] > VCO_min_hit_) {
+            col = key.second >> 9;
+            row = key.second & 0x1ff;
+            double mean_8_120 = uftoa_bins_8_120_[key] / (120 - 8);
+            double time_8_120 = (uftoa_bins_8_120_[key] / uftoa_bins_all_[key]) * (1.0 / ref_clock_frequency_);
+            double timebin_8_120 = (mean_8_120 / uftoa_bins_all_[key]) * time_8_120;
+            VCO_frequency = 1.0 / (timebin_8_120 * 8);
             VCO_tree->Fill();
         }
     }
