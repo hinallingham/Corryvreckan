@@ -499,10 +499,6 @@ bool EventLoaderTimepix4::decodeNextWord() {
                                 uftoa_bins_8_120_[vcoID]++;
                             }
                             uftoa_bins_all_[vcoID]++;
-                            if(m_ftoa_rise == 0 || m_ftoa_rise > 15)
-                                VCO_0_16__31_[vcoID]++;
-                            else
-                                VCO_1__15_[vcoID]++;
                         }
                     }
 
@@ -776,6 +772,8 @@ long double EventLoaderTimepix4::offsetCorrectedTime(long double time) {
     return correctedTime;
 }
 
+// calculation of true VCO frequency, performed through investigating whether the number of extended uftoa bins in a stable
+// subsample is stretched or contracted to fit into the maximum time window of 1/ref_clock_frequency.
 void EventLoaderTimepix4::calculate_VCO_calibration() {
     uint col, row;
     double VCO_frequency = 16 * ref_clock_frequency_;
@@ -783,24 +781,16 @@ void EventLoaderTimepix4::calculate_VCO_calibration() {
     VCO_tree->Branch("col", &col);
     VCO_tree->Branch("row", &row);
     VCO_tree->Branch("VCO_frequency", &VCO_frequency);
-    //    for(auto const& [key, val] : VCO_0_16__31_) {
-    //        col = key.second >> 9;
-    //        row = key.second & 0x1ff;
-    //        if((VCO_0_16__31_[key] + VCO_1__15_[key]) > VCO_min_hit_) {
-    //            VCO_frequency = ((VCO_0_16__31_[key] / (VCO_1__15_[key] / 15)) + 15) * (640 / 16);
-    //            VCO_tree->Fill();
-    //        }
-    //        else{
-    //            LOG(WARNING) << "Insufficient data for col " << col << " row " << row;
-    //        }
-    //    }
     for(auto const& [key, val] : uftoa_bins_all_) {
         if(uftoa_bins_all_[key] > VCO_min_hit_) {
             col = key.second >> 9;
             row = key.second & 0x1ff;
-            double mean_8_120 = uftoa_bins_8_120_[key] / (120 - 8);
+            // size of time bins is equal to the number of entries within them, so the time spent can be calculated based on
+            // the ratio to total hits.
             double time_8_120 = (uftoa_bins_8_120_[key] / uftoa_bins_all_[key]) * (1.0 / ref_clock_frequency_);
-            double timebin_8_120 = (mean_8_120 / uftoa_bins_all_[key]) * time_8_120;
+            double timebin_8_120 = time_8_120 / (120 - 8);
+            // calculation is performed on uftoa bins which is 8*vco_clock_frequency. So for the true VCO frequency the
+            // result needs to be divided by 8
             VCO_frequency = 1.0 / (timebin_8_120 * 8);
             VCO_tree->Fill();
         }
