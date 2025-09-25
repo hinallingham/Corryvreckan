@@ -89,6 +89,7 @@ namespace corryvreckan {
         TH1F* hHitTime;
         TH1F* hPileUp;
         TH1F* hExtendedUfToA;
+        TH1F* hSuperPixel;
 
         // ROOT graphs for digital pixels
         TH2F* hDigitalHitMap;
@@ -144,8 +145,9 @@ namespace corryvreckan {
         uint64_t m_packetTime[2] = {0, 0};
 
         // decoded column and row value
-        std::tuple<uint32_t, uint32_t> m_colrow;
-        uint32_t m_col, m_row;
+        uint32_t colRow_, sp_colRow_;
+        uint32_t col_, row_;
+        uint32_t sp_col_, sp_row_;
 
         // conversion factor from:
         // ref_clock_frequency typically equals 40.08 MHz but can also be 40 MHz
@@ -157,11 +159,12 @@ namespace corryvreckan {
         // however there can be corrections to this
         // if it runs faster then it counts up too quickly meaning it needs to be corrected downwards
         std::map<std::pair<std::string, uint32_t>, double> VCO_frequency_;
-        std::map<std::pair<std::string, uint32_t>, double> VCO_0_16__31_;
-        std::map<std::pair<std::string, uint32_t>, double> VCO_1__15_;
 
         std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_8_120_;
         std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_all_;
+
+        std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_8_120_sp_;
+        std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_all_sp_;
 
         bool VCOCorr_ = false;
         std::filesystem::path VCOCalibPath_;
@@ -216,8 +219,7 @@ namespace corryvreckan {
         std::array<unsigned, 5> decode_header(uint64_t packet);
 
         // decodes the row and column position from the address dat etc. Taken from spidr4tools
-        std::tuple<uint32_t, uint32_t>
-        decodeColRow(uint64_t pix, uint64_t sPix, uint64_t spixgrp, uint64_t header, bool top);
+        uint32_t decodeColRow(uint64_t pix, uint64_t sPix, uint64_t spixgrp, uint64_t header, bool top);
 
         // switches the file iterator from one to the next
         std::tuple<uint, std::vector<std::unique_ptr<std::ifstream>>::iterator>

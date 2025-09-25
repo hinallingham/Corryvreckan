@@ -404,28 +404,53 @@ bool EventLoaderTimepix4::decodeNextWord() {
                 if(decodePacket(m_dataPacket)) {
                     LOG(TRACE) << "Found pixel data!";
                     if(!m_unsynced[m_fIndex]) {
-                        m_col = std::get<0>(m_colrow);
-                        m_row = std::get<1>(m_colrow);
                         uint64_t ext_uftoa = (m_ftoa_rise << 3) + (m_uftoa_start - m_uftoa_stop);
-                        uint32_t colRow = (m_col << 9) | m_row;
+
+                        // super pixel column and row parameters for VCO corrections
+
+                        // Known issue of TPX4 data where sometimes 0 tot hits get registered, these should be ignored.
+                        if(m_tot == 0) {
+                            continue;
+                        }
                         long double time =
                             static_cast<long double>(m_fullToa) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // time in ns
                         double ToT =
                             static_cast<double>(m_fullTot) * 1 / (8 * 16 * ref_clock_frequency_ * 1E-3); // tot in ns
                         time = offsetCorrectedTime(time);
+
+                        // correction for VCO frequency
+                        if(VCOCorr_) {
+                            LOG(DEBUG) << "Performing VCO time correction";
+                            time = VCOCorrectedTime(time, m_ftoa_rise, sp_col_, sp_row_);
+                        }
+
+                        // correction for timewalk
+                        if(twCorr_ && w_tw_params_[m_detector->getName()]) {
+                            LOG(DEBUG) << "Performing timewalk correction";
+                            LOG(TRACE) << "Before correction " << time;
+                            time = twCorrectedTime(time, ToT, col_, row_);
+                            LOG(TRACE) << "After correction " << time;
+                        }
+
                         // Filtering out digital pixel data into their own triggers
                         bool digCompare = false;
                         for(uint16_t dig_input = 0; dig_input < 4; dig_input++) {
                             for(const auto& digColRow : m_digColRow[dig_input]) {
-                                digCompare = (digColRow == colRow);
+                                digCompare = (digColRow == colRow_);
                                 if(digCompare) {
+                                    // correction for VCO frequency
+                                    if(VCOCorr_) {
+                                        LOG(DEBUG) << "Performing VCO time correction";
+                                        time = VCOCorrectedTime(time, m_ftoa_rise, sp_col_, sp_row_);
+                                    }
+
                                     auto trig = std::make_shared<TimerSignal>(detectorID, time, TimerType::TRIGGER);
-                                    std::string tag = "DigitalPixel_c" + std::to_string(m_col) + "_r" +
-                                                      std::to_string(m_row) + "_" + m_detector->getName();
+                                    std::string tag = "DigitalPixel_c" + std::to_string(col_) + "_r" + std::to_string(row_) +
+                                                      "_" + m_detector->getName();
                                     trig->setTag(tag);
                                     sorted_triggers_.push(trig);
                                     hDigitalHitTime->Fill(static_cast<double>(Units::convert(time, "s")));
-                                    hDigitalHitMap->Fill(m_col, m_row);
+                                    hDigitalHitMap->Fill(col_, row_);
                                     hDigitalRawToT->Fill(static_cast<double>(m_tot));
                                     hDigitalRawFullToT->Fill(static_cast<double>(m_fullTot));
                                     hDigitalToT->Fill(ToT);
@@ -447,33 +472,14 @@ bool EventLoaderTimepix4::decodeNextWord() {
                                 break;
                         }
                         if(!digCompare) {
-                            // Known issue of TPX4 data where sometimes 0 tot hits get registered, these should be ignored.
-                            if(m_tot == 0) {
-                                continue;
-                            }
-
-                            // correction for VCO frequency
-                            if(VCOCorr_) {
-                                LOG(DEBUG) << "Performing VCO time correction";
-                                time = VCOCorrectedTime(time, m_ftoa_rise, m_col, m_row);
-                            }
-
-                            // correction for timewalk
-                            if(twCorr_ && w_tw_params_[m_detector->getName()]) {
-                                LOG(DEBUG) << "Performing timewalk correction";
-                                LOG(TRACE) << "Before correction " << time;
-                                time = twCorrectedTime(time, ToT, m_col, m_row);
-                                LOG(TRACE) << "After correction " << time;
-                            }
-
                             auto pixel =
-                                std::make_shared<Pixel>(detectorID, m_col, m_row, static_cast<int>(m_fullTot), ToT, time);
+                                std::make_shared<Pixel>(detectorID, col_, row_, static_cast<int>(m_fullTot), ToT, time);
                             pixel->setCharge(ToT);
                             sorted_pixels_.push(pixel);
                             hits_++;
 
                             // Filling of histograms
-                            hHitMap->Fill(m_col, m_row);
+                            hHitMap->Fill(col_, row_);
                             hHitTime->Fill(static_cast<double>(Units::convert(time, "s")));
 
                             hRawToT->Fill(static_cast<double>(m_tot));
@@ -494,11 +500,11 @@ bool EventLoaderTimepix4::decodeNextWord() {
                             hExtendedUfToA->Fill(static_cast<double>(ext_uftoa));
                         }
                         if(calculate_VCO_) {
-                            std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), colRow);
+                            std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), sp_colRow_);
                             if(ext_uftoa >= 8 && ext_uftoa < 120) {
-                                uftoa_bins_8_120_[vcoID]++;
+                                uftoa_bins_8_120_sp_[vcoID]++;
                             }
-                            uftoa_bins_all_[vcoID]++;
+                            uftoa_bins_all_sp_[vcoID]++;
                         }
                     }
 
@@ -599,11 +605,18 @@ bool EventLoaderTimepix4::decodePacket(uint64_t dataPacket) {
                             m_tot); // full corrected ToT | units of ~195 ps (1/(640*8 MHz))
         m_fullToa = fullToa(m_ext_toa, m_uftoa_start, m_uftoa_stop, m_ftoa_rise) +
                     toa_clkdll_correction(m_sPGroup); // rfull corrected ToA | units of ~195 ps (1/(640*8 MHz))
-        m_colrow = decodeColRow(m_pixel, m_sPixel, m_sPGroup, header, top); // decodes the row and col value from the address
+        colRow_ = decodeColRow(m_pixel, m_sPixel, m_sPGroup, header, top); // decodes the row and col value from the address
+        col_ = colRow_ >> 9;
+        row_ = colRow_ & 0x1FF;
+
+        // every double column and every 4 rows is one super pixel (1 VCO per superpixel)
+        sp_col_ = col_ >> 1;
+        sp_row_ = row_ >> 2;
+        sp_colRow_ = sp_col_ << 8 | sp_row_;
 
         LOG(TRACE) << " ";
-        LOG(TRACE) << "Col " << std::get<0>(m_colrow);
-        LOG(TRACE) << "Row " << std::get<1>(m_colrow);
+        LOG(TRACE) << "Col " << col_;
+        LOG(TRACE) << "Row " << row_;
         LOG(TRACE) << "tot " << m_tot;
         LOG(TRACE) << "ftoa_fall " << m_ftoa_fall;
         LOG(TRACE) << "ftoa_rise " << m_ftoa_rise;
@@ -629,7 +642,7 @@ std::array<unsigned, 5> EventLoaderTimepix4::decode_header(uint64_t packet) {
 }
 
 // decodes the row and column position from the address dat etc. Taken from spidr4tools
-std::tuple<uint32_t, uint32_t> EventLoaderTimepix4::decodeColRow(
+uint32_t EventLoaderTimepix4::decodeColRow(
     uint64_t pix, uint64_t sPix, uint64_t spixgrp, uint64_t header, bool top) { // taken from spidr4tools
     uint32_t col;
     uint32_t row;
@@ -640,8 +653,7 @@ std::tuple<uint32_t, uint32_t> EventLoaderTimepix4::decodeColRow(
         col = 448 - 1 - col;
         row = 512 - 1 - row;
     }
-
-    return {col, row};
+    return (col << 9) | row;
 }
 
 // switches the file iterator from one to the next
@@ -775,19 +787,19 @@ long double EventLoaderTimepix4::offsetCorrectedTime(long double time) {
 // calculation of true VCO frequency, performed through investigating whether the number of extended uftoa bins in a stable
 // subsample is stretched or contracted to fit into the maximum time window of 1/ref_clock_frequency.
 void EventLoaderTimepix4::calculate_VCO_calibration() {
-    uint col, row;
+    uint32_t spCol, spRow;
     double VCO_frequency = 16 * ref_clock_frequency_;
     TTree* VCO_tree = new TTree("VCO_tree", "VCO_tree");
-    VCO_tree->Branch("col", &col);
-    VCO_tree->Branch("row", &row);
+    VCO_tree->Branch("spRow", &spRow);
+    VCO_tree->Branch("spCol", &spCol);
     VCO_tree->Branch("VCO_frequency", &VCO_frequency);
-    for(auto const& [key, val] : uftoa_bins_all_) {
-        if(uftoa_bins_all_[key] > VCO_min_hit_) {
-            col = key.second >> 9;
-            row = key.second & 0x1ff;
+    for(auto const& [key, val] : uftoa_bins_all_sp_) {
+        if(uftoa_bins_all_sp_[key] > VCO_min_hit_) {
+            spCol = key.second >> 8;
+            spRow = key.second & 0x7f;
             // size of time bins is equal to the number of entries within them, so the time spent can be calculated based on
             // the ratio to total hits.
-            double time_8_120 = (uftoa_bins_8_120_[key] / uftoa_bins_all_[key]) * (1.0 / ref_clock_frequency_);
+            double time_8_120 = (uftoa_bins_8_120_sp_[key] / uftoa_bins_all_sp_[key]) * (1.0 / ref_clock_frequency_);
             double timebin_8_120 = time_8_120 / (120 - 8);
             // calculation is performed on uftoa bins which is 8*vco_clock_frequency. So for the true VCO frequency the
             // result needs to be divided by 8
@@ -826,10 +838,10 @@ void EventLoaderTimepix4::loadVCOCalibration(std::filesystem::path entry) {
 }
 
 // corrects the measured time according to the true VCO frequency
-long double EventLoaderTimepix4::VCOCorrectedTime(long double time, uint64_t ftoa_rise, uint32_t col, uint32_t row) {
+long double EventLoaderTimepix4::VCOCorrectedTime(long double time, uint64_t ftoa_rise, uint32_t sp_col, uint32_t sp_row) {
     double f_VCO = ref_clock_frequency_ * 16; // baseline vco frequency
-    uint32_t colRow = (col << 9) | row;
-    std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), colRow);
+    uint32_t sp_colRow = (sp_col << 8) | sp_row;
+    std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), sp_colRow);
     long double correctedTime = time;
     if(VCO_frequency_.count(vcoID) > 0) {
         correctedTime = time - static_cast<double>(ftoa_rise) * ((1 / VCO_frequency_[vcoID]) - (1 / f_VCO));
