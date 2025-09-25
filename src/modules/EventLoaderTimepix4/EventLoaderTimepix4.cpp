@@ -42,7 +42,7 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     calculate_VCO_ = config_.get<bool>("calculate_VCO");
 
     // calibration and correction paths
-    if(config_.has("vco_calibration_path")) {
+    if(config_.has("VCO_calibration_path")) {
         LOG(STATUS) << "Loading VCO calibration";
         VCOCalibPath_ = config_.getPath("VCO_calibration_path");
         VCOCorr_ = true;
@@ -822,17 +822,17 @@ void EventLoaderTimepix4::loadVCOCalibration(std::filesystem::path entry) {
             return;
         }
         LOG(INFO) << "Found VCO correction data in " << entry << " for " << m_detector->getName();
-        uint row, col;
+        uint sp_row, sp_col;
         double VCO_frequency;
-        dataTree->SetBranchAddress("row", &row);
-        dataTree->SetBranchAddress("col", &col);
+        dataTree->SetBranchAddress("spRow", &sp_row);
+        dataTree->SetBranchAddress("spCol", &sp_col);
         dataTree->SetBranchAddress("VCO_frequency", &VCO_frequency);
         long int nEntrees = dataTree->GetEntries();
         for(uint i = 0; i < nEntrees; ++i) {
             dataTree->GetEntry(i);
-            uint32_t colRow = (col << 9) | row;
-            std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), colRow);
-            VCO_frequency_[vcoID] = VCO_frequency;
+            uint32_t sp_colRow = (sp_col << 8) | sp_row;
+            std::pair<std::string, uint32_t> sp_vcoID = std::make_pair(m_detector->getName(), sp_colRow);
+            VCO_frequency_[sp_vcoID] = VCO_frequency;
         }
     }
 }
@@ -841,10 +841,10 @@ void EventLoaderTimepix4::loadVCOCalibration(std::filesystem::path entry) {
 long double EventLoaderTimepix4::VCOCorrectedTime(long double time, uint64_t ftoa_rise, uint32_t sp_col, uint32_t sp_row) {
     double f_VCO = ref_clock_frequency_ * 16; // baseline vco frequency
     uint32_t sp_colRow = (sp_col << 8) | sp_row;
-    std::pair<std::string, uint32_t> vcoID = std::make_pair(m_detector->getName(), sp_colRow);
+    std::pair<std::string, uint32_t> sp_vcoID = std::make_pair(m_detector->getName(), sp_colRow);
     long double correctedTime = time;
-    if(VCO_frequency_.count(vcoID) > 0) {
-        correctedTime = time - static_cast<double>(ftoa_rise) * ((1 / VCO_frequency_[vcoID]) - (1 / f_VCO));
+    if(VCO_frequency_.count(sp_vcoID) > 0) {
+        correctedTime = time - static_cast<double>(ftoa_rise) * ((1 / VCO_frequency_[sp_vcoID]) - (1 / f_VCO));
     }
     if(time - correctedTime != 0)
         LOG(TRACE) << "VCO correction | Old time = " << time << " | New time = " << correctedTime
