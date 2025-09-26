@@ -145,23 +145,21 @@ namespace corryvreckan {
         uint64_t m_packetTime[2] = {0, 0};
 
         // decoded column and row value
-        uint32_t colRow_, sp_colRow_;
-        uint32_t col_, row_;
+        uint32_t m_colRow, sp_colRow_;
+        uint32_t m_col, m_row;
         uint32_t sp_col_, sp_row_;
 
         // conversion factor from:
-        // ref_clock_frequency typically equals 40.08 MHz but can also be 40 MHz
+        // ref_clock_frequency typically equals 40.08 MHz but can also be 40 MHz (for example at DESY)
         // heartbeat tdc (~25n | 1/40.08 MHz^-1)
         // fine tdc (~1.56ns | 1/(16 * 40.08 MHz) | 1/641.28 MHz^-1)
         // ultrafine tdc (~195 ps | 1/(8 * 16 * 40.08 MHz) | 1/(8 * 641.28) MHz^-1)
 
         // standard vco frequency is 8*ref_frequency (641.28 MHz)
-        // however there can be corrections to this
-        // if it runs faster then it counts up too quickly meaning it needs to be corrected downwards
+        // however there are corrections to this
+        // if it runs faster, then it counts up too quickly and we can see this in the ftoa and extended uftoa bin
+        // distribution. more is explained in the timepix 4 telescope paper
         std::map<std::pair<std::string, uint32_t>, double> VCO_frequency_;
-
-        std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_8_120_;
-        std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_all_;
 
         std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_8_120_sp_;
         std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_all_sp_;
@@ -176,6 +174,7 @@ namespace corryvreckan {
         std::map<std::pair<std::string, uint32_t>, std::vector<double>> tw_params_;
         std::map<std::string, bool> w_tw_params_;
         bool globalTimewalk_;
+        uint16_t offset_par_;
 
         // location of the digital pixels in the matrix for filtering
         std::map<uint32_t, std::vector<uint32_t>> m_digColRow;

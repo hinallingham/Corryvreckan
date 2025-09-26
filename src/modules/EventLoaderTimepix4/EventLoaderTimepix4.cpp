@@ -31,6 +31,7 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     config_.setDefault<double>("ref_clock_frequency", 40.08);
     config_.setDefault<bool>("calculate_VCO", false);
     config_.setDefault<uint16_t>("VCO_min_hit", 1000);
+    config_.setDefault<uint16_t>("offset_par", 2);
 
     m_buffer_depth = config_.get<size_t>("buffer_depth");
 
@@ -51,6 +52,7 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     if(config_.has("timewalk_correction_path")) {
         LOG(STATUS) << "Loading Timewalk correction";
         TimeWalkCorrectionPath_ = config_.getPath("timewalk_correction_path");
+        offset_par_ = config_.get<uint16_t>("offset_par");
         twCorr_ = true;
     }
 }
@@ -428,7 +430,7 @@ bool EventLoaderTimepix4::decodeNextWord() {
                         if(twCorr_ && w_tw_params_[m_detector->getName()]) {
                             LOG(DEBUG) << "Performing timewalk correction";
                             LOG(TRACE) << "Before correction " << time;
-                            time = twCorrectedTime(time, ToT, col_, row_);
+                            time = twCorrectedTime(time, ToT, m_col, m_row);
                             LOG(TRACE) << "After correction " << time;
                         }
 
@@ -436,7 +438,7 @@ bool EventLoaderTimepix4::decodeNextWord() {
                         bool digCompare = false;
                         for(uint16_t dig_input = 0; dig_input < 4; dig_input++) {
                             for(const auto& digColRow : m_digColRow[dig_input]) {
-                                digCompare = (digColRow == colRow_);
+                                digCompare = (digColRow == m_colRow);
                                 if(digCompare) {
                                     // correction for VCO frequency
                                     if(VCOCorr_) {
@@ -445,12 +447,12 @@ bool EventLoaderTimepix4::decodeNextWord() {
                                     }
 
                                     auto trig = std::make_shared<TimerSignal>(detectorID, time, TimerType::TRIGGER);
-                                    std::string tag = "DigitalPixel_c" + std::to_string(col_) + "_r" + std::to_string(row_) +
-                                                      "_" + m_detector->getName();
+                                    std::string tag = "DigitalPixel_c" + std::to_string(m_col) + "_r" +
+                                                      std::to_string(m_row) + "_" + m_detector->getName();
                                     trig->setTag(tag);
                                     sorted_triggers_.push(trig);
                                     hDigitalHitTime->Fill(static_cast<double>(Units::convert(time, "s")));
-                                    hDigitalHitMap->Fill(col_, row_);
+                                    hDigitalHitMap->Fill(m_col, m_row);
                                     hDigitalRawToT->Fill(static_cast<double>(m_tot));
                                     hDigitalRawFullToT->Fill(static_cast<double>(m_fullTot));
                                     hDigitalToT->Fill(ToT);
@@ -473,13 +475,13 @@ bool EventLoaderTimepix4::decodeNextWord() {
                         }
                         if(!digCompare) {
                             auto pixel =
-                                std::make_shared<Pixel>(detectorID, col_, row_, static_cast<int>(m_fullTot), ToT, time);
+                                std::make_shared<Pixel>(detectorID, m_col, m_row, static_cast<int>(m_fullTot), ToT, time);
                             pixel->setCharge(ToT);
                             sorted_pixels_.push(pixel);
                             hits_++;
 
                             // Filling of histograms
-                            hHitMap->Fill(col_, row_);
+                            hHitMap->Fill(m_col, m_row);
                             hHitTime->Fill(static_cast<double>(Units::convert(time, "s")));
 
                             hRawToT->Fill(static_cast<double>(m_tot));
@@ -605,18 +607,18 @@ bool EventLoaderTimepix4::decodePacket(uint64_t dataPacket) {
                             m_tot); // full corrected ToT | units of ~195 ps (1/(640*8 MHz))
         m_fullToa = fullToa(m_ext_toa, m_uftoa_start, m_uftoa_stop, m_ftoa_rise) +
                     toa_clkdll_correction(m_sPGroup); // rfull corrected ToA | units of ~195 ps (1/(640*8 MHz))
-        colRow_ = decodeColRow(m_pixel, m_sPixel, m_sPGroup, header, top); // decodes the row and col value from the address
-        col_ = colRow_ >> 9;
-        row_ = colRow_ & 0x1FF;
+        m_colRow = decodeColRow(m_pixel, m_sPixel, m_sPGroup, header, top); // decodes the row and col value from the address
+        m_col = m_colRow >> 9;
+        m_row = m_colRow & 0x1FF;
 
         // every double column and every 4 rows is one super pixel (1 VCO per superpixel)
-        sp_col_ = col_ >> 1;
-        sp_row_ = row_ >> 2;
+        sp_col_ = m_col >> 1;
+        sp_row_ = m_row >> 2;
         sp_colRow_ = sp_col_ << 8 | sp_row_;
 
         LOG(TRACE) << " ";
-        LOG(TRACE) << "Col " << col_;
-        LOG(TRACE) << "Row " << row_;
+        LOG(TRACE) << "Col " << m_col;
+        LOG(TRACE) << "Row " << m_row;
         LOG(TRACE) << "tot " << m_tot;
         LOG(TRACE) << "ftoa_fall " << m_ftoa_fall;
         LOG(TRACE) << "ftoa_rise " << m_ftoa_rise;
@@ -879,6 +881,7 @@ void EventLoaderTimepix4::loadTimeWalkCorrection(std::filesystem::path entry) {
     long int nEntrees = dataTree->GetEntries();
     double chi2ndf;
     std::vector<double>* tw_params = nullptr;
+    double offset;
     int row, col;
     std::string* deviceName = nullptr;
     std::string* tw_model = nullptr;
@@ -887,12 +890,12 @@ void EventLoaderTimepix4::loadTimeWalkCorrection(std::filesystem::path entry) {
     dataTree->SetBranchAddress("params", &tw_params);
     dataTree->SetBranchAddress("chi2ndf", &chi2ndf);
     dataTree->SetBranchAddress("deviceName", &deviceName);
+    dataTree->SetBranchAddress("offset", &offset);
     dataTree->SetBranchAddress("timewalk_function", &tw_model);
     dataTree->GetEntry(0);
     std::vector<double> global_tw_params = *tw_params;
     double global_chi2ndf = chi2ndf;
     timewalk_function_ = std::make_unique<TFormula>("timewalk_function", tw_model->c_str());
-
     if(*deviceName != m_detector->getName()) {
         LOG(WARNING) << "Wrong device, skipping";
         return;
@@ -911,16 +914,19 @@ void EventLoaderTimepix4::loadTimeWalkCorrection(std::filesystem::path entry) {
     }
     // If local corrections are chosen then those select few will be overwritten.
     if(!globalTimewalk_) {
-        LOG(INFO) << "Using per pixel timewalk parameters for valid pixels";
+        LOG(INFO)
+            << "Using per pixel timewalk parameters for valid pixels. Other pixels simply receive an offset correction";
         for(long int i = 1; i < nEntrees; ++i) { // skip first entry as it is the global parameter
             dataTree->GetEntry(i);
             uint32_t colRow = static_cast<uint>(col) << 9 | static_cast<uint>(row);
             std::pair<std::string, uint32_t> twID = std::make_pair(m_detector->getName(), colRow);
             // a/((q+b)^d)+c
             // only overwrite the global timewalk parameter if the per pixel fit was fine
-            if(chi2ndf < 100) {
+            if(chi2ndf < 50) {
                 tw_params_[twID] = *tw_params;
                 LOG(DEBUG) << "Using per pixel timewalk parameters for x " << col << " y " << row;
+            } else {
+                tw_params_[twID][offset_par_] = offset;
             }
         }
     }
