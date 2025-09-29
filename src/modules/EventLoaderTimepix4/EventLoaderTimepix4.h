@@ -89,7 +89,6 @@ namespace corryvreckan {
         TH1F* hHitTime;
         TH1F* hPileUp;
         TH1F* hExtendedUfToA;
-        TH1F* hSuperPixel;
 
         // ROOT graphs for digital pixels
         TH2F* hDigitalHitMap;
