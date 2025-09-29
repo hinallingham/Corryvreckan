@@ -31,7 +31,6 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     config_.setDefault<double>("ref_clock_frequency", 40.08);
     config_.setDefault<bool>("calculate_VCO", false);
     config_.setDefault<uint16_t>("VCO_min_hit", 1000);
-    config_.setDefault<uint16_t>("offset_par", 2);
 
     m_buffer_depth = config_.get<size_t>("buffer_depth");
 
@@ -52,7 +51,6 @@ EventLoaderTimepix4::EventLoaderTimepix4(Configuration& config, std::shared_ptr<
     if(config_.has("timewalk_correction_path")) {
         LOG(STATUS) << "Loading Timewalk correction";
         TimeWalkCorrectionPath_ = config_.getPath("timewalk_correction_path");
-        offset_par_ = config_.get<uint16_t>("offset_par");
         twCorr_ = true;
     }
 }
@@ -881,7 +879,6 @@ void EventLoaderTimepix4::loadTimeWalkCorrection(std::filesystem::path entry) {
     long int nEntrees = dataTree->GetEntries();
     double chi2ndf;
     std::vector<double>* tw_params = nullptr;
-    double offset;
     int row, col;
     std::string* deviceName = nullptr;
     std::string* tw_model = nullptr;
@@ -890,7 +887,6 @@ void EventLoaderTimepix4::loadTimeWalkCorrection(std::filesystem::path entry) {
     dataTree->SetBranchAddress("params", &tw_params);
     dataTree->SetBranchAddress("chi2ndf", &chi2ndf);
     dataTree->SetBranchAddress("deviceName", &deviceName);
-    dataTree->SetBranchAddress("offset", &offset);
     dataTree->SetBranchAddress("timewalk_function", &tw_model);
     dataTree->GetEntry(0);
     std::vector<double> global_tw_params = *tw_params;
@@ -914,19 +910,16 @@ void EventLoaderTimepix4::loadTimeWalkCorrection(std::filesystem::path entry) {
     }
     // If local corrections are chosen then those select few will be overwritten.
     if(!globalTimewalk_) {
-        LOG(INFO)
-            << "Using per pixel timewalk parameters for valid pixels. Other pixels simply receive an offset correction";
+        LOG(INFO) << "Using per pixel timewalk parameters for valid pixels.";
         for(long int i = 1; i < nEntrees; ++i) { // skip first entry as it is the global parameter
             dataTree->GetEntry(i);
             uint32_t colRow = static_cast<uint>(col) << 9 | static_cast<uint>(row);
             std::pair<std::string, uint32_t> twID = std::make_pair(m_detector->getName(), colRow);
             // a/((q+b)^d)+c
             // only overwrite the global timewalk parameter if the per pixel fit was fine
-            if(chi2ndf < 50) {
+            if(chi2ndf < 100) {
                 tw_params_[twID] = *tw_params;
                 LOG(DEBUG) << "Using per pixel timewalk parameters for x " << col << " y " << row;
-            } else {
-                tw_params_[twID][offset_par_] = offset;
             }
         }
     }

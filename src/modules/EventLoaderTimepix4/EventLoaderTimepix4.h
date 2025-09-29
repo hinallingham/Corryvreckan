@@ -174,7 +174,6 @@ namespace corryvreckan {
         std::map<std::pair<std::string, uint32_t>, std::vector<double>> tw_params_;
         std::map<std::string, bool> w_tw_params_;
         bool globalTimewalk_;
-        uint16_t offset_par_;
 
         // location of the digital pixels in the matrix for filtering
         std::map<uint32_t, std::vector<uint32_t>> m_digColRow;
