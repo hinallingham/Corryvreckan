@@ -327,7 +327,7 @@ StatusCode Tracking4D::run(const std::shared_ptr<Clipboard>& clipboard) {
         }
     }
 
-    // If there are no detectors or less than the required minimal number of clusters then stop trying to track
+    // If there are no detectors or less than the required minimal number of planes with clusters then stop trying to track
     if((reference_first == reference_last) || (trees.size() < min_hits_on_track_)) {
         // Fill histogram
         tracksPerEvent->Fill(0);
@@ -384,7 +384,7 @@ StatusCode Tracking4D::run(const std::shared_ptr<Clipboard>& clipboard) {
 
             // Loop over each subsequent plane and look for a cluster within the timing cuts
             size_t detector_nr = 2;
-            auto num_detectors = get_detectors().size();
+            auto num_detectors = get_regular_detectors(!exclude_DUT_).size();
             // Get all detectors here to also include passive layers which might contribute to scattering
             for(auto& detector : get_detectors()) {
                 if(detector->isAuxiliary() && exclude_auxiliary_) {
