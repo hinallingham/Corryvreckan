@@ -13,8 +13,10 @@
 #define TIMEPIX4EVENTLOADER_H 1
 
 #include <TCanvas.h>
+#include <TFile.h>
 #include <TH1F.h>
 #include <TH2F.h>
+#include <TTree.h>
 #include <filesystem>
 #include <queue>
 #include <stdio.h>
@@ -34,6 +36,8 @@ namespace corryvreckan {
         // Standard algorithm functions
         void initialize() override;
         StatusCode run(const std::shared_ptr<Clipboard>& clipboard) override;
+
+        void finalize(const std::shared_ptr<ReadonlyClipboard>& clipboard) override;
 
     private:
         enum headerIdentifier : uint8_t {
@@ -84,10 +88,30 @@ namespace corryvreckan {
         TH1F* hRawFullToA;
         TH1F* hHitTime;
         TH1F* hPileUp;
+        TH1F* hExtendedUfToA;
+
+        // ROOT graphs for digital pixels
+        TH2F* hDigitalHitMap;
+        TH1F* hDigitalRawToT;
+        TH1F* hDigitalRawFullToT;
+        TH1F* hDigitalToT;
+        TH1F* hDigitalRawToA;
+        TH1F* hDigitalRawExtendedToA;
+        TH1F* hDigitalFToARise;
+        TH1F* hDigitalFToAFall;
+        TH1F* hDigitalUfToAStop;
+        TH1F* hDigitalUfToAStart;
+        TH1F* hDigitalRawFullToA;
+        TH1F* hDigitalHitTime;
+        TH1F* hDigitalPileUp;
+        TH1F* hDigitalExtendedUfToA;
 
         // configuration parameters:
         std::string m_inputDirectory;
         std::filesystem::path m_inputPath;
+        double ref_clock_frequency_;
+        bool calculate_VCO_;
+        uint16_t VCO_min_hit_;
 
         // data information
         heartbeatData m_hbData;
@@ -98,6 +122,8 @@ namespace corryvreckan {
         std::vector<uint64_t> m_dataBuffer;
         uint64_t m_dataPacket;
         long long int m_currentEvent;
+
+        uint64_t hits_ = 0;
 
         // pixel packet variables
         uint64_t m_addr;
@@ -118,16 +144,39 @@ namespace corryvreckan {
         uint64_t m_packetTime[2] = {0, 0};
 
         // decoded column and row value
-        std::tuple<uint32_t, uint32_t> m_colrow;
+        uint32_t m_colRow, sp_colRow_;
+        uint32_t m_col, m_row;
+        uint32_t sp_col_, sp_row_;
 
         // conversion factor from:
-        // heartbeat tdc (25ns)
-        // fine tdc (~1.56ns | 1/640 MHz^-1)
-        // ultrafine tdc (~195 ps | 1/(8*640) MHz^-1)
+        // ref_clock_frequency typically equals 40.08 MHz but can also be 40 MHz (for example at DESY)
+        // heartbeat tdc (~25n | 1/40.08 MHz^-1)
+        // fine tdc (~1.56ns | 1/(16 * 40.08 MHz) | 1/641.28 MHz^-1)
+        // ultrafine tdc (~195 ps | 1/(8 * 16 * 40.08 MHz) | 1/(8 * 641.28) MHz^-1)
+
+        // standard vco frequency is 8*ref_frequency (641.28 MHz)
+        // however there are corrections to this
+        // if it runs faster, then it counts up too quickly and we can see this in the ftoa and extended uftoa bin
+        // distribution. more is explained in the timepix 4 telescope paper
+        std::map<std::pair<std::string, uint32_t>, double> VCO_frequency_;
+
+        std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_8_120_sp_;
+        std::map<std::pair<std::string, uint32_t>, double> uftoa_bins_all_sp_;
+
+        bool VCOCorr_ = false;
+        std::filesystem::path VCOCalibPath_;
+
+        bool twCorr_ = false;
+        std::filesystem::path TimeWalkCorrectionPath_;
+
+        std::unique_ptr<TFormula> timewalk_function_;
+        std::map<std::pair<std::string, uint32_t>, std::vector<double>> tw_params_;
+        std::map<std::string, bool> w_tw_params_;
+        bool globalTimewalk_;
 
         // location of the digital pixels in the matrix for filtering
-        std::tuple<uint32_t, uint32_t> m_digColRow[8] = {
-            {0, 0}, {4, 1}, {441, 2}, {445, 3}, {2, 508}, {6, 509}, {443, 510}, {447, 511}};
+        std::map<uint32_t, std::vector<uint32_t>> m_digColRow;
+        uint32_t trigID_{0};
 
         uint m_fIndex = 0;
 
@@ -149,6 +198,8 @@ namespace corryvreckan {
         };
 
         std::priority_queue<std::shared_ptr<Pixel>, PixelVector, CompareTimeGreater<Pixel>> sorted_pixels_;
+        std::priority_queue<std::shared_ptr<TimerSignal>, TimerSignalVector, CompareTimeGreater<TimerSignal>>
+            sorted_triggers_;
 
         // decodes the next word, consisting of a header which tells me how many following datapackets are part of
         // (pixel/heartbeat data)
@@ -165,11 +216,7 @@ namespace corryvreckan {
         std::array<unsigned, 5> decode_header(uint64_t packet);
 
         // decodes the row and column position from the address dat etc. Taken from spidr4tools
-        std::tuple<uint32_t, uint32_t>
-        decodeColRow(uint64_t pix, uint64_t sPix, uint64_t spixgrp, uint64_t header, bool top);
-
-        // compares whether the tuple is part of the digital pixel array
-        bool compareTupleEq(std::tuple<uint32_t, uint32_t> tuple1, std::tuple<uint32_t, uint32_t> tuple2);
+        uint32_t decodeColRow(uint64_t pix, uint64_t sPix, uint64_t spixgrp, uint64_t header, bool top);
 
         // switches the file iterator from one to the next
         std::tuple<uint, std::vector<std::unique_ptr<std::ifstream>>::iterator>
@@ -181,17 +228,17 @@ namespace corryvreckan {
         // converts gray encoded bits to binary
         uint16_t GrayToBin(uint16_t val);
 
-        // Decode TOT. Units are period of 8*640MHz (195 ps)
+        // Decode TOT. Units are period of 8*16*ref_clock_frequnecy_ (~195 ps)
         uint64_t fullTot(uint64_t ftoa_rise, uint64_t ftoa_fall, uint64_t uftoa_start, uint64_t uftoa_stop, uint64_t tot) {
             return ((tot << 7) + ((ftoa_rise - ftoa_fall) << 3) - (uftoa_start - uftoa_stop));
         }
 
-        // Decode TOA. Units are period of 8*640MHz (195 ps)
+        // Decode TOA. Units are period of 8*16*ref_clock_frequnecy_ (195 ps)
         uint64_t fullToa(uint64_t toa, uint64_t uftoa_start, uint64_t uftoa_stop, uint64_t ftoa_rise) {
             return ((toa << 7) - (ftoa_rise << 3) + (uftoa_start - uftoa_stop));
         }
 
-        // Corrects latency delay due to DDLL clock distribution. Units are period of 8*640MHz (195 ps)
+        // Corrects latency delay due to DDLL clock distribution. Units are period of 8*16*ref_clock_frequnecy_ (195 ps)
         uint64_t toa_clkdll_correction(uint64_t spgroup_addr = 0) { return spgroup_addr << 2; }
 
         // address including pixel, super pixel and super pixel group values
@@ -206,16 +253,16 @@ namespace corryvreckan {
         // pixel address
         uint64_t getPixel(uint64_t packet) { return (packet >> 46) & 0x7; }
 
-        // Time of Arrival (ToA) | units of 25 ns (1/(40 MHz))
+        // Time of Arrival (ToA) | units of ~25 ns (1/ref_clock_frequency_)
         uint16_t getToA(uint64_t packet) { return (packet >> 30) & 0xffff; }
 
-        // fine ToA rising edge | units of ~1.56 ns (1/(640 MHz)
+        // fine ToA rising edge | units of ~1.56 ns (1/(16 * ref_clock_frequency_)
         uint64_t getFToARise(uint64_t packet) { return (packet >> 17) & 0x1f; }
 
-        // fine ToA falling edge | units of ~1.56 ns (1/(640 MHz)
+        // fine ToA falling edge | units of ~1.56 ns (1/(16 * ref_clock_frequency_)
         uint64_t getFToAFall(uint64_t packet) { return (packet >> 12) & 0x1f; }
 
-        // Time over Threshold | units of 25 ns  (1/(40 MHz))
+        // Time over Threshold | units of 25 ns  (1/(ref_clock_frequency_))
         uint64_t getToT(uint64_t packet) { return (packet >> 1) & 0x7ff; }
 
         // bit to register whether another hit was coming in while pixel was busy
@@ -227,6 +274,25 @@ namespace corryvreckan {
         uint64_t uftoaBin[16] = {4, 5, 8, 6, 8, 8, 8, 7, 3, 8, 8, 8, 2, 8, 1, 0};
         uint64_t UftoaStart(uint64_t value) { return uftoaBin[value >> 26 & 0x000F]; }
         uint64_t UftoaStop(uint64_t value) { return uftoaBin[value >> 22 & 0x000F]; }
+
+        // corrects the measured time according to the offset given in the geometry file for the detector
+        long double offsetCorrectedTime(long double time);
+
+        // Perform VCO calibration
+        void calculate_VCO_calibration();
+
+        // Load correction of parameters
+        // Read in VCO calibration
+        void loadVCOCalibration(std::filesystem::path path);
+
+        // corrects the measured time according to the true VCO frequency
+        long double VCOCorrectedTime(long double time, uint64_t ftoa_rise, uint32_t col, uint32_t row);
+
+        // Read in timewalk correction
+        void loadTimeWalkCorrection(std::filesystem::path path);
+
+        // timewalk correction of time values | time[ns], charge[e-/ns]
+        long double twCorrectedTime(long double time, double charge, uint64_t col, uint64_t row);
     };
 } // namespace corryvreckan
 #endif // Timepix4EVENTLOADER_H
