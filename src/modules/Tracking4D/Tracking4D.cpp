@@ -327,8 +327,8 @@ StatusCode Tracking4D::run(const std::shared_ptr<Clipboard>& clipboard) {
         }
     }
 
-    // If there are no detectors then stop trying to track
-    if(reference_first == reference_last) {
+    // If there are no detectors or less than the required minimal number of planes with clusters then stop trying to track
+    if((reference_first == reference_last) || (trees.size() < min_hits_on_track_)) {
         // Fill histogram
         tracksPerEvent->Fill(0);
 
@@ -384,6 +384,7 @@ StatusCode Tracking4D::run(const std::shared_ptr<Clipboard>& clipboard) {
 
             // Loop over each subsequent plane and look for a cluster within the timing cuts
             size_t detector_nr = 2;
+            auto num_detectors = get_regular_detectors(!exclude_DUT_).size();
             // Get all detectors here to also include passive layers which might contribute to scattering
             for(auto& detector : get_detectors()) {
                 if(detector->isAuxiliary() && exclude_auxiliary_) {
@@ -435,11 +436,13 @@ StatusCode Tracking4D::run(const std::shared_ptr<Clipboard>& clipboard) {
                     LOG(DEBUG) << "Skipping passive plane.";
                     continue;
                 }
+                // processed detectors +1
+                detector_nr++;
 
                 // Determine whether a track can still be assembled given the number of current hits and the number of
                 // detectors to come. Reduces computing time.
-                detector_nr++;
-                if(refTrack.getNClusters() + (trees.size() - detector_nr + 1) < min_hits_on_track_) {
+                if((refTrack.getNClusters() + (trees.size() - detector_nr + 1) + (num_detectors - min_hits_on_track_)) <
+                   min_hits_on_track_) {
                     LOG(DEBUG) << "No chance to find a track - too few detectors left: " << refTrack.getNClusters() << " + "
                                << trees.size() << " - " << detector_nr << " < " << min_hits_on_track_;
                     continue;
@@ -489,7 +492,7 @@ StatusCode Tracking4D::run(const std::shared_ptr<Clipboard>& clipboard) {
                                   (distanceY * distanceY) / (spatial_cuts_[detector].y() * spatial_cuts_[detector].y());
 
                     if(norm > 1) {
-                        LOG(DEBUG) << "Cluster outside the cuts. Normalized distance: " << norm;
+                        LOG(DEBUG) << detectorID << " Cluster outside the cuts. Normalized distance: " << norm;
                         continue;
                     }
 
