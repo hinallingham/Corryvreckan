@@ -44,7 +44,20 @@ The problem is solved twice, with the scattering term (`k = scattering_scale`) a
 ### Parameters
 * `momentum`: beam momentum for Highland. Default `3GeV`.
 * `scattering_scale`: k. Default `1.0`.
-* `residual_window`: half width of the window around the median for the RMS. Default `60um`.
+* `residual_window`: half width of the window around the median for the RMS. Default `60um`. Several values (e.g.
+  `60um, 100um, 200um, 1000um`, at most `histogram_range`): the first is the nominal one; V, δV and the outside fraction
+  of every window are stored in the `measurements` tree and the model is solved with each of them (`window_scan`).
+* `scattering_scale_scan`: `kmin, kmax, n`: the model is re-solved for n values of k from kmin to kmax (tree `kscan`, as
+  the Python macro `resolve_telres.py`). Default: off.
+* `scattering_scale_scan_max_pointing`: in the k scan, the slope of the DUT σ_int vs the pointing uses only plane sets
+  with a pointing below this value. Default `15um`.
+* `analytic_sigma_int`: σ of every plane for the analytic pointing (MALTA telescope paper, tree `analytic_pointing`);
+  ≤ 0 = off. Default `10.5um`.
+* `linear_fit_sigma_int_x`, `linear_fit_sigma_int_y`: matrix, one row per reference plane: `plane name, σ(class 1), ...,
+  σ(class max_cluster_size_class)` (plain numbers in µm, e.g. from a joint multi-run solution). If given (both), the
+  per-track "Linear Fit" at the DUT is computed for every used track with a DUT cluster: σ_DUT² = Σ_j w_j²
+  σ_int,j(size class of plane j on this track)², w = weights of the unweighted line through all reference planes at the
+  nominal DUT z, no scattering (as `telres_linear_fit_per_track.py`, but with the real cluster sizes of each track).
 * `histogram_range`, `histogram_bin_width`: residual histograms. Defaults `1mm`, `1um`.
 * `max_cluster_size_class`: number of cluster-size classes; the last one is "this size or larger". Default `4`.
 * `min_planes_in_fit`: smallest number of planes of a line. Default `2`.
@@ -92,6 +105,22 @@ the DUT (DUTAssociation; the closest one is used). Tracks without a DUT cluster 
   (per plane) and size fractions `f` (plane × class)
 * `results/{scattering,noscattering}/{x,y}/`: `sigma_int` (TH2D plane × size class), `pointing_vs_nplanes`
   (TGraphErrors), `dut_sigma_int_vs_pointing_size<s>` (TGraphErrors, one point per plane set)
+* `measurements` also holds `V_windows`, `dV_windows`, `outside_windows` (one value per `residual_window`).
+* `kscan` (TTree, if `scattering_scale_scan`): axis, k, χ²/ndf of the telescope rows (measured plane ≠ DUT; ndf = rows −
+  free telescope parameters) and of all rows, χ², ndf, slope of the DUT σ_int (size class 1, 2) = √(V − pointing²) vs
+  the pointing of the plane set, `pointing` (per pointing set) with `pointing_nplanes`, `sigma_int` (plane × class).
+* `window_scan` (TTree, if more than one `residual_window`): window, variant (0: k = `scattering_scale`, 1: no
+  scattering), axis, χ², ndf, used rows, `sigma_int`, `pointing`, `pointing_nplanes`.
+* `analytic_pointing` (TTree): per pointing set the analytic pointing with σ = `analytic_sigma_int` for every plane,
+  unweighted line at the nominal z: without scattering (= the paper's linear regression), with Highland (k = 1) and with
+  k = `scattering_scale`.
+* `linear_fit/` (if `linear_fit_sigma_int_*`): `sigma_dut_{x,y}` (per-track σ_DUT, 0.01 µm bins) and the tree `results`
+  (axis, tracks, mean and RMS over the tracks, √⟨σ_DUT²⟩, weights `w`).
+
+Validation against the Python macros (run 746): `macros/corry_validation/validate_C_telres.py` of the analysis template.
+k scan, window moments, window solutions and the analytic pointing agree to ≤ 2e-7 µm (relative 1e-15 for χ²); the
+Linear Fit √⟨σ²⟩ equals the value from the size fractions exactly, mean ± RMS agree with the Python cluster dump within
+the different track selection.
 
 ### Usage
 ```toml

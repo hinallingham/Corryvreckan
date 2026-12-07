@@ -73,7 +73,8 @@ namespace corryvreckan {
         // configuration
         double momentum_{};
         double scattering_scale_{};
-        double window_{};
+        double window_{};               // nominal residual window [um] (first value of residual_window)
+        std::vector<double> windows_{}; // all residual windows [um]; the others are evaluated in window_scan
         double hist_range_{};
         double bin_width_{};
         size_t nclass_{};
@@ -88,6 +89,23 @@ namespace corryvreckan {
         std::vector<std::vector<std::string>> pointing_sets_cfg_;
         std::vector<std::vector<std::string>> plane_sets_cfg_;
         std::vector<std::vector<std::string>> hat_splits_cfg_;
+
+        // scan of the scattering scale k: (kmin, kmax, n); empty = off. DUT slope fit only for pointing below the cut [um]
+        std::vector<double> kscan_{};
+        double kscan_max_pointing_{};
+
+        // analytic pointing (MALTA telescope paper): every plane sigma = analytic_sigma_int [um], <= 0: off
+        double analytic_sigma_int_{};
+
+        // per-track "Linear Fit": sigma_DUT^2 = sum_j w_j^2 sigma_int,j(size class of plane j)^2, sigma_int from the
+        // configuration (linear_fit_sigma_int_x / _y: rows "plane, sigma(class 1), ..., sigma(class nclass)" [um]);
+        // tracks with all reference planes and a DUT cluster, weights of the full reference set at the nominal DUT z
+        bool linear_fit_on_{false};
+        std::array<std::vector<std::vector<double>>, 2> lf_sigma_{}; // [axis][plane][class] um (0 for the DUT)
+        std::vector<double> lf_w_{};                                  // per plane (0 for the DUT)
+        std::array<TH1D*, 2> lf_hist_{};
+        std::array<double, 2> lf_s1_{}, lf_s2_{}; // per axis: sum over tracks of sigma_DUT and of sigma_DUT^2
+        double lf_n_{0};
 
         // geometry
         std::vector<std::shared_ptr<Detector>> planes_; // sorted in z: references and the DUT

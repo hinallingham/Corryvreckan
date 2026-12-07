@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <limits>
 #include <numeric>
 #include <sstream>
 
@@ -78,7 +79,18 @@ AnalysisTelescopeResolution::AnalysisTelescopeResolution(Configuration& config,
 
     momentum_ = config_.get<double>("momentum");
     scattering_scale_ = config_.get<double>("scattering_scale");
-    window_ = config_.get<double>("residual_window") * 1e3;  // um
+    for(auto wv : config_.getArray<double>("residual_window")) {
+        windows_.push_back(wv * 1e3); // um
+    }
+    window_ = windows_.empty() ? 0. : windows_.front();
+    config_.setDefault<double>("scattering_scale_scan_max_pointing", Units::get<double>(15, "um"));
+    config_.setDefault<double>("analytic_sigma_int", Units::get<double>(10.5, "um"));
+    kscan_ = config_.getArray<double>("scattering_scale_scan", std::vector<double>{});
+    if(!kscan_.empty() && (kscan_.size() != 3 || kscan_[2] < 1 || kscan_[1] < kscan_[0])) {
+        throw InvalidValueError(config_, "scattering_scale_scan", "needs three values: kmin, kmax (>= kmin), number of points");
+    }
+    kscan_max_pointing_ = config_.get<double>("scattering_scale_scan_max_pointing") * 1e3;
+    analytic_sigma_int_ = config_.get<double>("analytic_sigma_int") * 1e3;
     hist_range_ = config_.get<double>("histogram_range") * 1e3; // um
     bin_width_ = config_.get<double>("histogram_bin_width") * 1e3;
     nclass_ = config_.get<size_t>("max_cluster_size_class");
@@ -95,7 +107,11 @@ AnalysisTelescopeResolution::AnalysisTelescopeResolution(Configuration& config,
     } else if(frame != "global") {
         throw InvalidValueError(config_, "residual_frame", "has to be \"global\" or \"local\"");
     }
-    if(nclass_ < 1 || min_planes_ < 2 || window_ <= 0 || hist_range_ <= window_) {
+    bool win_ok = !windows_.empty();
+    for(auto wv : windows_) {
+        win_ok &= (wv > 0 && wv <= hist_range_);
+    }
+    if(nclass_ < 1 || min_planes_ < 2 || !win_ok || hist_range_ <= window_) {
         throw InvalidValueError(config_,
                                 "residual_window",
                                 "needs max_cluster_size_class >= 1, min_planes_in_fit >= 2, 0 < window < histogram_range");
@@ -296,6 +312,57 @@ void AnalysisTelescopeResolution::initialize() {
             }
             std::sort(F.begin(), F.end());
             pointing_sets_.push_back(F);
+        }
+    }
+
+    // per-track Linear Fit: sigma_int per plane and size class from the configuration
+    for(size_t ax = 0; ax < 2; ax++) {
+        const std::string key = std::string("linear_fit_sigma_int_") + (ax == 0 ? "x" : "y");
+        if(!config_.has(key)) {
+            continue;
+        }
+        linear_fit_on_ = true;
+        lf_sigma_[ax].assign(planes_.size(), std::vector<double>(nclass_, -1.));
+        for(const auto& row : config_.getMatrix<std::string>(key)) {
+            if(row.size() != nclass_ + 1) {
+                throw InvalidValueError(config_, key, "every row needs the plane name and " + std::to_string(nclass_) +
+                                                          " values in um (one per cluster size class)");
+            }
+            const auto j = index_of(row[0]);
+            for(size_t cc = 0; cc < nclass_; cc++) {
+                lf_sigma_[ax][j][cc] = std::stod(row[cc + 1]);
+            }
+        }
+        for(auto j : refs_) {
+            if(lf_sigma_[ax][j][0] < 0) {
+                throw InvalidValueError(config_, key, "missing reference plane " + planes_[j]->getName());
+            }
+        }
+    }
+    if(linear_fit_on_) {
+        if(lf_sigma_[0].empty() || lf_sigma_[1].empty()) {
+            throw InvalidValueError(config_, "linear_fit_sigma_int_x", "give both linear_fit_sigma_int_x and _y");
+        }
+        std::vector<double> zf;
+        for(auto j : refs_) {
+            zf.push_back(z_nom_[j]);
+        }
+        const auto w = line_weights(zf, z_nom_[dut_]);
+        lf_w_.assign(planes_.size(), 0.);
+        for(size_t jj = 0; jj < refs_.size(); jj++) {
+            lf_w_[refs_[jj]] = w[jj];
+        }
+        auto* d = make_dir(getROOTDirectory(), "linear_fit");
+        d->cd();
+        for(size_t ax = 0; ax < 2; ax++) {
+            const std::string axn = ax == 0 ? "x" : "y";
+            lf_hist_[ax] = new TH1D(("sigma_dut_" + axn).c_str(),
+                                    ("per-track Linear Fit at the DUT, " + axn +
+                                     ": #sqrt{#Sigma_{j} w_{j}^{2} #sigma_{int,j}(size)^{2}};#sigma_{DUT} [#mum];tracks")
+                                        .c_str(),
+                                    4000,
+                                    0.,
+                                    40.);
         }
     }
 
@@ -541,6 +608,20 @@ StatusCode AnalysisTelescopeResolution::run(const std::shared_ptr<Clipboard>& cl
             }
         }
 
+        if(linear_fit_on_ && cl[dut_] != nullptr) {
+            lf_n_ += 1;
+            for(size_t ax = 0; ax < 2; ax++) {
+                double v = 0;
+                for(auto j : refs_) {
+                    const double sg = lf_sigma_[ax][j][cls[j]];
+                    v += lf_w_[j] * lf_w_[j] * sg * sg;
+                }
+                lf_hist_[ax]->Fill(std::sqrt(v));
+                lf_s1_[ax] += std::sqrt(v);
+                lf_s2_[ax] += v;
+            }
+        }
+
         if(truth_tree_on_) {
             t_cx_.assign(np, 0.);
             t_cy_.assign(np, 0.);
@@ -735,6 +816,7 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
         std::vector<double> wm;              // mean weights (F order)
         std::vector<std::vector<double>> f;  // fractions (F order, class)
         double S;                            // scattering at k = 1 [um^2]
+        std::vector<double> Vw, dVw, outw;   // V, dV, outside fraction for every residual window
     };
     std::vector<Meas> meas;
     for(size_t k = 0; k < combos_.size(); k++) {
@@ -745,8 +827,8 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
                 if(a.n < 1) {
                     continue;
                 }
-                Meas m{k, ax, s, a.n, 0, 0, 1, 0, 0, false, {}, {}, 0};
-                // median, then moments inside median +- window
+                Meas m{k, ax, s, a.n, 0, 0, 1, 0, 0, false, {}, {}, 0, {}, {}, {}};
+                // median, then moments inside median +- window, for every residual window (the first is the nominal)
                 auto* h = a.hist;
                 const int nb = h->GetNbinsX();
                 const double tot = h->Integral(0, nb + 1);
@@ -758,30 +840,38 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
                         break;
                     }
                 }
-                double s0 = 0, s1 = 0;
-                for(int b = 1; b <= nb; b++) {
-                    const double x = h->GetBinCenter(b);
-                    if(std::fabs(x - med) < window_) {
-                        s0 += h->GetBinContent(b);
-                        s1 += h->GetBinContent(b) * x;
-                    }
-                }
-                if(s0 > 1) {
-                    const double mean = s1 / s0;
-                    double m2 = 0, m4 = 0;
+                for(auto win : windows_) {
+                    double s0 = 0, s1 = 0, V = 0, dV = 0, out = 1;
                     for(int b = 1; b <= nb; b++) {
                         const double x = h->GetBinCenter(b);
-                        if(std::fabs(x - med) < window_) {
-                            const double d2 = (x - mean) * (x - mean);
-                            m2 += h->GetBinContent(b) * d2;
-                            m4 += h->GetBinContent(b) * d2 * d2;
+                        if(std::fabs(x - med) < win) {
+                            s0 += h->GetBinContent(b);
+                            s1 += h->GetBinContent(b) * x;
                         }
                     }
-                    m.V = m2 / s0;
-                    m4 /= s0;
-                    m.dV = std::sqrt(std::max(m4 - m.V * m.V, 1e-6) / s0);
-                    m.outside = 1. - s0 / tot;
+                    if(s0 > 1) {
+                        const double mean = s1 / s0;
+                        double m2 = 0, m4 = 0;
+                        for(int b = 1; b <= nb; b++) {
+                            const double x = h->GetBinCenter(b);
+                            if(std::fabs(x - med) < win) {
+                                const double d2 = (x - mean) * (x - mean);
+                                m2 += h->GetBinContent(b) * d2;
+                                m4 += h->GetBinContent(b) * d2 * d2;
+                            }
+                        }
+                        V = m2 / s0;
+                        m4 /= s0;
+                        dV = std::sqrt(std::max(m4 - V * V, 1e-6) / s0);
+                        out = 1. - s0 / tot;
+                    }
+                    m.Vw.push_back(V);
+                    m.dVw.push_back(dV);
+                    m.outw.push_back(out);
                 }
+                m.V = m.Vw[0];
+                m.dV = m.dVw[0];
+                m.outside = m.outw[0];
                 m.used = (a.n >= min_entries_ && m.outside <= max_outside_ && m.dV > 0);
                 const double den = a.ns * a.stt - a.st * a.st;
                 if(a.ns > 10 && den > 0) {
@@ -820,9 +910,9 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
         }
         return row;
     };
-    auto solve = [&](size_t ax, double kscat) {
+    auto solve = [&](size_t ax, double kscat, const std::vector<Meas>& M) {
         std::vector<const Meas*> rows;
-        for(const auto& m : meas) {
+        for(const auto& m : M) {
             if(m.ax == ax && m.used) {
                 rows.push_back(&m);
             }
@@ -910,7 +1000,7 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
     std::array<std::array<Sol, 2>, 2> sols; // [variant][axis]
     for(size_t v = 0; v < 2; v++) {
         for(size_t ax = 0; ax < 2; ax++) {
-            sols[v][ax] = solve(ax, kvals[v]);
+            sols[v][ax] = solve(ax, kvals[v], meas);
         }
     }
 
@@ -918,7 +1008,7 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
     auto* tm = new TTree("measurements", "one entry per residual histogram (measured plane, plane set, axis, size class)");
     int t_ax = 0, t_i = 0, t_mask = 0, t_s = 0, t_used = 0;
     double t_n = 0, t_V = 0, t_dV = 0, t_out = 0, t_S = 0, t_slope = 0, t_eslope = 0, t_pred_s = 0, t_pred_n = 0;
-    std::vector<double> t_w, t_f;
+    std::vector<double> t_w, t_f, t_Vw, t_dVw, t_outw;
     tm->Branch("axis", &t_ax);
     tm->Branch("plane", &t_i);
     tm->Branch("mask", &t_mask);
@@ -935,6 +1025,9 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
     tm->Branch("Vpred_noscattering", &t_pred_n);
     tm->Branch("w", &t_w);
     tm->Branch("f", &t_f);
+    tm->Branch("V_windows", &t_Vw);
+    tm->Branch("dV_windows", &t_dVw);
+    tm->Branch("outside_windows", &t_outw);
     size_t n_warn = 0;
     for(const auto& m : meas) {
         const auto& c = combos_[m.k];
@@ -950,6 +1043,9 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
         t_S = m.S;
         t_slope = m.slope;
         t_eslope = m.eslope;
+        t_Vw = m.Vw;
+        t_dVw = m.dVw;
+        t_outw = m.outw;
         t_w.assign(np, 0.);
         t_f.assign(np * nclass_, 0.);
         for(size_t jj = 0; jj < c.F.size(); jj++) {
@@ -976,7 +1072,7 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
     }
 
     // pointing of a plane set F at the DUT: weights and size fractions from the DUT histograms of F (all DUT classes)
-    auto pointing = [&](const std::vector<size_t>& F, size_t ax, size_t v, double& err) {
+    auto pointing_k = [&](const std::vector<size_t>& F, size_t ax, const Sol& sol, double kscat, double& err) {
         unsigned mask = 0;
         for(auto j : F) {
             mask |= (1u << j);
@@ -1020,9 +1116,12 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
                 }
             }
         }
-        const double P = g.dot(sols[v][ax].u) + kvals[v] * kvals[v] * scattering_S(dut_, F, wm);
-        err = std::sqrt(std::max(g.dot(sols[v][ax].cov * g), 0.));
+        const double P = g.dot(sol.u) + kscat * kscat * scattering_S(dut_, F, wm);
+        err = std::sqrt(std::max(g.dot(sol.cov * g), 0.));
         return P;
+    };
+    auto pointing = [&](const std::vector<size_t>& F, size_t ax, size_t v, double& err) {
+        return pointing_k(F, ax, sols[v][ax], kvals[v], err);
     };
 
     for(size_t v = 0; v < 2; v++) {
@@ -1144,6 +1243,251 @@ void AnalysisTelescopeResolution::finalize(const std::shared_ptr<ReadonlyClipboa
             lg << "    pointing at the DUT:" << logp.str();
             LOG(STATUS) << lg.str();
         }
+    }
+
+    // ---------------------------------------------------------------- scan of the scattering scale k
+    auto sigma_vec = [&](const Sol& sol) {
+        std::vector<double> v(nu);
+        for(size_t q = 0; q < nu; q++) {
+            v[q] = std::sqrt(std::max(sol.u(static_cast<long>(q)), 0.));
+        }
+        return v;
+    };
+    auto pointing_vec = [&](size_t ax, const Sol& sol, double kscat) {
+        std::vector<double> v;
+        for(const auto& F : pointing_sets_) {
+            double e = 0;
+            v.push_back(std::sqrt(std::max(pointing_k(F, ax, sol, kscat, e), 0.)));
+        }
+        return v;
+    };
+    std::vector<int> p_n;
+    for(const auto& F : pointing_sets_) {
+        p_n.push_back(static_cast<int>(F.size()));
+    }
+    if(!kscan_.empty()) {
+        top->cd();
+        auto* tks = new TTree("kscan",
+                              "linear model re-solved for a scan of the scattering scale k: chi2/ndf of the telescope rows "
+                              "(measured plane != DUT, ndf = rows - free telescope parameters) and of all rows, slope of the "
+                              "DUT sigma_int (size class 1, 2) = sqrt(V - pointing^2) vs the pointing of the plane set (sets "
+                              "with pointing < scattering_scale_scan_max_pointing), pointing at the DUT per pointing set [um], "
+                              "sigma_int [um] (plane x class)");
+        int q_ax = 0;
+        double q_k = 0, q_ct = 0, q_ca = 0, q_s1 = 0, q_s2 = 0, q_chi2 = 0, q_ndf = 0;
+        std::vector<double> q_P, q_sig;
+        std::vector<int> q_n = p_n;
+        tks->Branch("axis", &q_ax);
+        tks->Branch("k", &q_k);
+        tks->Branch("chi2ndf_tel", &q_ct);
+        tks->Branch("chi2ndf_all", &q_ca);
+        tks->Branch("chi2", &q_chi2);
+        tks->Branch("ndf", &q_ndf);
+        tks->Branch("dut_slope_size1", &q_s1);
+        tks->Branch("dut_slope_size2", &q_s2);
+        tks->Branch("pointing", &q_P);
+        tks->Branch("pointing_nplanes", &q_n);
+        tks->Branch("sigma_int", &q_sig);
+        const auto nk = static_cast<size_t>(std::lround(kscan_[2]));
+        std::ostringstream lk;
+        lk << "scattering scale scan:";
+        for(size_t ax = 0; ax < 2; ax++) {
+            double best_k = 0, best_c = std::numeric_limits<double>::max();
+            for(size_t ik = 0; ik < nk; ik++) {
+                const double kk =
+                    nk > 1 ? kscan_[0] + (kscan_[1] - kscan_[0]) * static_cast<double>(ik) / static_cast<double>(nk - 1)
+                           : kscan_[0];
+                const auto sol = solve(ax, kk, meas);
+                double ct = 0, ca = 0, ntel = 0, nall = 0;
+                for(const auto& m : meas) {
+                    if(m.ax != ax || !m.used) {
+                        continue;
+                    }
+                    const double r = design(m).dot(sol.u) - (m.V - kk * kk * m.S);
+                    const double c2 = r * r / (m.dV * m.dV);
+                    ca += c2;
+                    nall += 1;
+                    if(combos_[m.k].i != dut_) {
+                        ct += c2;
+                        ntel += 1;
+                    }
+                }
+                double nfree = 0, nfree_tel = 0;
+                for(size_t q = 0; q < nu; q++) {
+                    if(!sol.fixed[q]) {
+                        nfree += 1;
+                        nfree_tel += (q / nclass_ != dut_) ? 1 : 0;
+                    }
+                }
+                q_ax = static_cast<int>(ax);
+                q_k = kk;
+                q_chi2 = ca;
+                q_ndf = nall - nfree;
+                q_ct = ct / std::max(ntel - nfree_tel, 1.);
+                q_ca = ca / std::max(nall - nfree, 1.);
+                // DUT sigma_int vs pointing: least-squares slope of sqrt(V - P) vs sqrt(P), unweighted
+                for(size_t s = 0; s < 2; s++) {
+                    double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+                    for(const auto& m : meas) {
+                        const auto& c = combos_[m.k];
+                        if(c.i != dut_ || m.ax != ax || m.s != s || !m.used) {
+                            continue;
+                        }
+                        double e = 0;
+                        const double P = pointing_k(c.F, ax, sol, kk, e);
+                        if(P > 0 && P < kscan_max_pointing_ * kscan_max_pointing_ && m.V > P) {
+                            const double x = std::sqrt(P), y = std::sqrt(m.V - P);
+                            n += 1;
+                            sx += x;
+                            sy += y;
+                            sxx += x * x;
+                            sxy += x * y;
+                        }
+                    }
+                    const double den = n * sxx - sx * sx;
+                    const double sl = (n > 3 && den > 0) ? (n * sxy - sx * sy) / den : std::numeric_limits<double>::quiet_NaN();
+                    (s == 0 ? q_s1 : q_s2) = sl;
+                }
+                q_P = pointing_vec(ax, sol, kk);
+                q_sig = sigma_vec(sol);
+                tks->Fill();
+                if(q_ct < best_c) {
+                    best_c = q_ct;
+                    best_k = kk;
+                }
+            }
+            lk << "  " << (ax == 0 ? "x" : "y") << ": telescope chi2/ndf minimal at k = " << std::fixed << std::setprecision(2)
+               << best_k << " (" << std::setprecision(1) << best_c << ")";
+        }
+        tks->Write();
+        LOG(STATUS) << lk.str();
+    }
+
+    // ---------------------------------------------------------------- the linear model for every residual window
+    if(windows_.size() > 1) {
+        top->cd();
+        auto* tws = new TTree("window_scan",
+                              "linear model solved with the V of every residual window (window [um], variant 0: scattering "
+                              "(k = scattering_scale), 1: no scattering): chi2, ndf, used rows, sigma_int [um] (plane x "
+                              "class), pointing at the DUT per pointing set [um]");
+        int w_ax = 0, w_var = 0;
+        double w_win = 0, w_chi2 = 0, w_ndf = 0, w_nused = 0;
+        std::vector<double> w_sig, w_P;
+        std::vector<int> w_n = p_n;
+        tws->Branch("window", &w_win);
+        tws->Branch("variant", &w_var);
+        tws->Branch("axis", &w_ax);
+        tws->Branch("chi2", &w_chi2);
+        tws->Branch("ndf", &w_ndf);
+        tws->Branch("n_used", &w_nused);
+        tws->Branch("sigma_int", &w_sig);
+        tws->Branch("pointing", &w_P);
+        tws->Branch("pointing_nplanes", &w_n);
+        for(size_t wi = 0; wi < windows_.size(); wi++) {
+            auto M = meas;
+            double nused = 0;
+            for(auto& m : M) {
+                m.V = m.Vw[wi];
+                m.dV = m.dVw[wi];
+                m.outside = m.outw[wi];
+                m.used = (m.n >= min_entries_ && m.outside <= max_outside_ && m.dV > 0);
+            }
+            for(size_t v = 0; v < 2; v++) {
+                for(size_t ax = 0; ax < 2; ax++) {
+                    nused = 0;
+                    for(const auto& m : M) {
+                        nused += (m.ax == ax && m.used) ? 1 : 0;
+                    }
+                    const auto sol = solve(ax, kvals[v], M);
+                    w_win = windows_[wi];
+                    w_var = static_cast<int>(v);
+                    w_ax = static_cast<int>(ax);
+                    w_chi2 = sol.chi2;
+                    w_ndf = sol.ndf;
+                    w_nused = nused;
+                    w_sig = sigma_vec(sol);
+                    w_P = pointing_vec(ax, sol, kvals[v]);
+                    tws->Fill();
+                }
+            }
+        }
+        tws->Write();
+    }
+
+    // ---------------------------------------------------------------- analytic pointing (MALTA telescope paper)
+    if(analytic_sigma_int_ > 0) {
+        top->cd();
+        auto* ta = new TTree("analytic_pointing",
+                             "analytic pointing at the DUT for every pointing set: all planes sigma = analytic_sigma_int, "
+                             "unweighted straight line, nominal z; without scattering, with Highland scattering (k = 1) and "
+                             "with k = scattering_scale [um]");
+        std::string a_set;
+        int a_n = 0, a_mask = 0;
+        double a_sig = analytic_sigma_int_, a_p0 = 0, a_p1 = 0, a_pk = 0;
+        ta->Branch("set", &a_set);
+        ta->Branch("nplanes", &a_n);
+        ta->Branch("mask", &a_mask);
+        ta->Branch("sigma_int", &a_sig);
+        ta->Branch("no_scattering", &a_p0);
+        ta->Branch("with_scattering", &a_p1);
+        ta->Branch("with_scattering_k", &a_pk);
+        std::ostringstream la;
+        la << "analytic pointing (sigma_int " << analytic_sigma_int_ << " um), no scattering / Highland:";
+        for(const auto& F : pointing_sets_) {
+            std::vector<double> zf;
+            a_set.clear();
+            a_mask = 0;
+            for(auto j : F) {
+                zf.push_back(z_nom_[j]);
+                a_set += std::to_string(j);
+                a_mask |= (1 << j);
+            }
+            const auto w = line_weights(zf, z_nom_[dut_]);
+            double v0 = 0;
+            for(auto wj : w) {
+                v0 += wj * wj * analytic_sigma_int_ * analytic_sigma_int_;
+            }
+            const double S = scattering_S(dut_, F, w);
+            a_n = static_cast<int>(F.size());
+            a_p0 = std::sqrt(v0);
+            a_p1 = std::sqrt(v0 + S);
+            a_pk = std::sqrt(v0 + scattering_scale_ * scattering_scale_ * S);
+            ta->Fill();
+            la << "  {" << a_set << "} " << std::fixed << std::setprecision(2) << a_p0 << " / " << a_p1;
+        }
+        ta->Write();
+        LOG(STATUS) << la.str();
+    }
+
+    // ---------------------------------------------------------------- per-track Linear Fit
+    if(linear_fit_on_) {
+        auto* d = make_dir(top, "linear_fit");
+        d->cd();
+        auto* tl = new TTree("results",
+                             "per-track Linear Fit at the DUT (sigma_int from linear_fit_sigma_int_x/_y): tracks, mean and RMS "
+                             "over tracks of sigma_DUT, sqrt(mean sigma_DUT^2), weights of the reference planes [um]");
+        int l_ax = 0;
+        double l_n = lf_n_, l_mean = 0, l_rms = 0, l_rsq = 0;
+        std::vector<double> l_w = lf_w_;
+        tl->Branch("axis", &l_ax);
+        tl->Branch("n", &l_n);
+        tl->Branch("mean", &l_mean);
+        tl->Branch("rms", &l_rms);
+        tl->Branch("rms_of_sq", &l_rsq);
+        tl->Branch("w", &l_w);
+        std::ostringstream ll;
+        ll << "per-track Linear Fit (" << lf_n_ << " tracks):";
+        for(size_t ax = 0; ax < 2; ax++) {
+            l_ax = static_cast<int>(ax);
+            l_mean = lf_n_ > 0 ? lf_s1_[ax] / lf_n_ : 0.;
+            l_rms = lf_n_ > 0 ? std::sqrt(std::max(lf_s2_[ax] / lf_n_ - l_mean * l_mean, 0.)) : 0.;
+            l_rsq = lf_n_ > 0 ? std::sqrt(lf_s2_[ax] / lf_n_) : 0.;
+            tl->Fill();
+            ll << "  " << (ax == 0 ? "x " : "y ") << std::fixed << std::setprecision(3) << l_mean << " +- " << l_rms;
+        }
+        tl->Write();
+        LOG(STATUS) << ll.str();
+        top->cd();
     }
 
     // ---------------------------------------------------------------- kinks: Gaussian core and window RMS
