@@ -61,7 +61,6 @@ AnalysisDUT::AnalysisDUT(Configuration& config, std::shared_ptr<Detector> detect
     config_.setDefaultArray<double>("boxfit_coretail_width_syst", {0.});
     config_.setDefaultArray<int>("boxfit_coretail_ntail", {0, 1});
     config_.setDefault<bool>("boxfit_coretail_free_width", true);
-    config_.setDefaultArray<double>("boxfit_coretail_range_scan", {});
 
     time_cut_frameedge_ = config_.get<double>("time_cut_frameedge");
     spatial_cut_sensoredge_ = config_.get<double>("spatial_cut_sensoredge");
@@ -106,7 +105,7 @@ AnalysisDUT::AnalysisDUT(Configuration& config, std::shared_ptr<Detector> detect
         }
     }
     boxfit_coretail_free_width_ = config_.get<bool>("boxfit_coretail_free_width");
-    for(auto v : config_.getArray<double>("boxfit_coretail_range_scan")) {
+    for(auto v : config_.getArray<double>("boxfit_coretail_range_scan", std::vector<double>{})) {
         boxfit_coretail_range_scan_.push_back(static_cast<double>(Units::convert(v, "um")));
     }
     if(boxfit_coretail_ && (boxfit_width_ <= 0 || boxfit_width_y_ <= 0)) {
