@@ -229,6 +229,28 @@ namespace corryvreckan {
         int boxfit_inpixel_bins_;
         double boxfit_inpixel_range_; // [um]
         void boxFitInPixelFinalize(TDirectory* bdir);
+
+        // ---- z offset of the DUT from two beam components (diagonal band and horizontal band) at the same x0 ----
+        // r = x_cluster - x_track(z_used) = theta_x dz + const; per x0 slice dz = (<r>_diag - <r>_band) /
+        // (<theta_x>_diag - <theta_x>_band) (dut_z_from_beam_components.py). Windows in the format of FilterBeamComponent.
+        struct TwoBeamEntry {
+            double x0;  // track x at the z of the DUT cluster [mm]
+            double th;  // track theta_x [mrad]
+            double r;   // x residual cluster - track, global [um] (at the z of the DUT cluster)
+            int comp;   // 1 diagonal, 2 band, 0 neither
+        };
+        std::vector<TwoBeamEntry> twobeam_entries_;
+        bool two_beam_{false};
+        std::array<double, 2> tb_diag_line_{};    // a [rad], b [rad/mm]
+        double tb_diag_width_{}, tb_mid_offset_{}, tb_band_veto_{};
+        bool tb_use_mid_offset_{false};
+        std::vector<std::array<double, 3>> tb_bands_; // A [rad], B [rad/mm], H [rad]
+        std::vector<double> tb_band_side_;
+        size_t tb_band_index_{0};
+        double tb_slice_{}, tb_x0_min_{}, tb_trunc_{};
+        int tb_min_tracks_{};
+        std::vector<double> tb_shifts_;               // mm
+        void twoBeamFinalize();
     };
 } // namespace corryvreckan
 

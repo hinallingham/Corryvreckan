@@ -10,6 +10,9 @@
  */
 
 #include "AnalysisDUT.h"
+#include <TH2D.h>
+#include <iomanip>
+#include <limits>
 #include "CoreTailFit.hpp"
 #include <TGraphErrors.h>
 
@@ -120,6 +123,38 @@ AnalysisDUT::AnalysisDUT(Configuration& config, std::shared_ptr<Detector> detect
     boxfit_range_min_ = Units::convert(config_.get<double>("boxfit_range_min"), "um");
     boxfit_range_max_ = Units::convert(config_.get<double>("boxfit_range_max"), "um");
     boxfit_nsigma_ = config_.get<double>("boxfit_nsigma");
+    two_beam_ = config_.get<bool>("two_beam_dz", false);
+    if(two_beam_) {
+        auto l = config_.getArray<double>("two_beam_diagonal_line");
+        if(l.size() != 2) {
+            throw InvalidValueError(config_, "two_beam_diagonal_line", "needs two values: a [angle], b [angle/length]");
+        }
+        tb_diag_line_ = {l[0], l[1]};
+        tb_diag_width_ = config_.get<double>("two_beam_diagonal_width", Units::get<double>(4, "mrad"));
+        tb_use_mid_offset_ = config_.has("two_beam_mid_offset");
+        tb_mid_offset_ = config_.get<double>("two_beam_mid_offset", 0.);
+        for(const auto& b : config_.getMatrix<double>("two_beam_band_lines")) {
+            if(b.size() != 3) {
+                throw InvalidValueError(
+                    config_, "two_beam_band_lines", "every band needs three values: A [angle], B [angle/length], H [angle]");
+            }
+            tb_bands_.push_back({b[0], b[1], b[2]});
+        }
+        tb_band_veto_ = config_.get<double>("two_beam_band_veto", Units::get<double>(4, "mrad"));
+        tb_band_index_ = config_.get<size_t>("two_beam_band_index", 0);
+        if(tb_band_index_ >= tb_bands_.size()) {
+            throw InvalidValueError(config_, "two_beam_band_index", "larger than the number of two_beam_band_lines");
+        }
+        const double xref = m_detector->displacement().X();
+        for(const auto& b : tb_bands_) {
+            tb_band_side_.push_back((tb_diag_line_[0] + tb_diag_line_[1] * xref - (b[0] + b[1] * xref)) >= 0 ? 1.0 : -1.0);
+        }
+        tb_slice_ = config_.get<double>("two_beam_slice", Units::get<double>(0.5, "mm"));
+        tb_x0_min_ = config_.get<double>("two_beam_x0_min", Units::get<double>(-6, "mm"));
+        tb_min_tracks_ = config_.get<int>("two_beam_min_tracks", 150);
+        tb_trunc_ = static_cast<double>(Units::convert(config_.get<double>("two_beam_truncation", Units::get<double>(40, "um")), "um"));
+        tb_shifts_ = config_.getArray<double>("two_beam_shifts", std::vector<double>{0.});
+    }
     if(config_.getArray<double>("inpixel_bin_size").size() == 2) {
         inpixelBinSize_ = config_.get<ROOT::Math::XYPoint>("inpixel_bin_size");
     } else {
@@ -1053,6 +1088,27 @@ StatusCode AnalysisDUT::run(const std::shared_ptr<Clipboard>& clipboard) {
                 be.tie = tie;
                 boxfit_entries_.push_back(be);
             }
+            if(two_beam_) {
+                const auto cg = assoc_cluster->global();
+                const auto ti = track->getIntercept(cg.z());
+                const auto td = track->getDirection(cg.z());
+                const double thx = td.X() / td.Z();
+                TwoBeamEntry te{};
+                te.x0 = ti.X();
+                te.th = thx * 1e3;
+                te.r = (cg.x() - ti.X()) * 1e3;
+                const double dD = thx - (tb_diag_line_[0] + tb_diag_line_[1] * te.x0);
+                bool diag = std::fabs(dD) < tb_diag_width_;
+                if(tb_use_mid_offset_) {
+                    for(size_t q = 0; q < tb_bands_.size(); q++) {
+                        diag &= (tb_band_side_[q] * (thx - (tb_bands_[q][0] + tb_bands_[q][1] * te.x0)) > tb_mid_offset_);
+                    }
+                }
+                const auto& bb = tb_bands_[tb_band_index_];
+                const bool band = std::fabs(dD) > tb_band_veto_ && std::fabs(thx - (bb[0] + bb[1] * te.x0)) < bb[2];
+                te.comp = diag ? 1 : (band ? 2 : 0);
+                twobeam_entries_.push_back(te);
+            }
             if(boxfit_ && boxfit_inpixel_) {
                 auto lint = m_detector->getLocalIntercept(track.get());
                 auto ipx = m_detector->inPixel(lint);
@@ -1190,6 +1246,211 @@ void AnalysisDUT::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
     if(boxfit_) {
         boxFitFinalize();
     }
+    if(two_beam_) {
+        twoBeamFinalize();
+    }
+}
+
+void AnalysisDUT::twoBeamFinalize() {
+    TDirectory* directory = getROOTDirectory();
+    TDirectory* d = directory->mkdir("two_beam");
+    d->cd();
+    // truncated mean: start at the median, iterate mean inside +- tb_trunc_ until it moves by < 1e-3 um (max 10 times)
+    auto tmean = [&](std::vector<double> r, double& err) {
+        err = 0;
+        if(r.empty()) {
+            return 0.;
+        }
+        std::sort(r.begin(), r.end());
+        const size_t n = r.size();
+        double m = (n % 2 == 1) ? r[n / 2] : 0.5 * (r[n / 2 - 1] + r[n / 2]);
+        auto inside = [&](double c, double& mean, double& sd) {
+            double s0 = 0, s1 = 0;
+            for(auto x : r) {
+                if(std::fabs(x - c) < tb_trunc_) {
+                    s0 += 1;
+                    s1 += x;
+                }
+            }
+            mean = s0 > 0 ? s1 / s0 : c;
+            double s2 = 0;
+            for(auto x : r) {
+                if(std::fabs(x - c) < tb_trunc_) {
+                    s2 += (x - mean) * (x - mean);
+                }
+            }
+            sd = s0 > 0 ? std::sqrt(s2 / s0) : 0.;
+            return s0;
+        };
+        double mean = m, sd = 0;
+        for(int it = 0; it < 10; it++) {
+            inside(m, mean, sd);
+            if(std::fabs(mean - m) < 1e-3) {
+                break;
+            }
+            m = mean;
+        }
+        const double s0 = inside(m, mean, sd);
+        err = s0 > 0 ? sd / std::sqrt(s0) : 0.;
+        return mean;
+    };
+    double xmin = std::numeric_limits<double>::max(), xmax = -xmin;
+    double nd = 0, nb = 0;
+    for(const auto& e : twobeam_entries_) {
+        xmin = std::min(xmin, e.x0);
+        xmax = std::max(xmax, e.x0);
+        nd += (e.comp == 1);
+        nb += (e.comp == 2);
+    }
+    // per-track tree (cross-checks)
+    auto* et = new TTree("entries", "associated tracks: x0 [mm], theta_x [mrad], x residual cluster - track at the cluster z "
+                                    "[um], component (1 diagonal, 2 band, 0 neither)");
+    double e_x0 = 0, e_th = 0, e_r = 0;
+    int e_c = 0;
+    et->Branch("x0", &e_x0);
+    et->Branch("theta_x", &e_th);
+    et->Branch("r", &e_r);
+    et->Branch("comp", &e_c);
+    auto* h2 = new TH2D("thx_vs_x0", "associated tracks;x0 at the DUT [mm];#theta_{x} [mrad]", 400, -10, 10, 400, -20, 20);
+    for(const auto& e : twobeam_entries_) {
+        e_x0 = e.x0;
+        e_th = e.th;
+        e_r = e.r;
+        e_c = e.comp;
+        et->Fill();
+        h2->Fill(e.x0, e.th);
+    }
+    et->Write();
+    h2->Write();
+    if(twobeam_entries_.empty()) {
+        directory->cd();
+        return;
+    }
+    // slices: numpy.arange(floor(min), ceil(max) + slice, slice)
+    const double lo0 = std::floor(xmin), hi0 = std::ceil(xmax) + tb_slice_;
+    const auto ne = static_cast<size_t>(std::ceil((hi0 - lo0) / tb_slice_));
+    std::vector<double> edges(ne);
+    for(size_t k = 0; k < ne; k++) {
+        edges[k] = lo0 + static_cast<double>(k) * tb_slice_;
+    }
+    auto* st = new TTree("slices", "per shift and x0 slice: tracks, truncated mean residual +- error and mean theta_x of the "
+                                   "diagonal (d) and band (b) components, dz = (rd - rb) / (td - tb) [mm] +- error, used");
+    auto* rt = new TTree("results", "per shift: DUT z assumed = z of the DUT cluster + shift [mm], dz = z_true - z_assumed "
+                                    "(weighted mean of the slices with x0 >= two_beam_x0_min) [mm], chi2, ndf, dz without slicing");
+    double s_shift = 0, s_x0 = 0, s_rd = 0, s_erd = 0, s_rb = 0, s_erb = 0, s_td = 0, s_tb = 0, s_dz = 0, s_edz = 0;
+    int s_nd = 0, s_nb = 0, s_used = 0;
+    st->Branch("shift", &s_shift);
+    st->Branch("x0", &s_x0);
+    st->Branch("nd", &s_nd);
+    st->Branch("nb", &s_nb);
+    st->Branch("rd", &s_rd);
+    st->Branch("erd", &s_erd);
+    st->Branch("rb", &s_rb);
+    st->Branch("erb", &s_erb);
+    st->Branch("td", &s_td);
+    st->Branch("tb", &s_tb);
+    st->Branch("dz", &s_dz);
+    st->Branch("edz", &s_edz);
+    st->Branch("used", &s_used);
+    double q_shift = 0, q_dz = 0, q_edz = 0, q_chi2 = 0, q_glob = 0, q_dth = 0, q_nd = nd, q_nb = nb;
+    int q_ndf = 0;
+    rt->Branch("shift", &q_shift);
+    rt->Branch("dz", &q_dz);
+    rt->Branch("dz_err", &q_edz);
+    rt->Branch("chi2", &q_chi2);
+    rt->Branch("ndf", &q_ndf);
+    rt->Branch("dz_no_slicing", &q_glob);
+    rt->Branch("dtheta_mean", &q_dth);
+    rt->Branch("n_diag", &q_nd);
+    rt->Branch("n_band", &q_nb);
+    auto* g = new TGraphErrors();
+    g->SetName("dz_vs_x0");
+    g->SetTitle("DUT z offset per x0 slice (first shift);x0 at the DUT [mm];dz = z_{true} - z_{used} [mm]");
+    std::ostringstream lg;
+    lg << "two-beam DUT z: " << nd << " diagonal, " << nb << " band tracks;";
+    for(size_t is = 0; is < tb_shifts_.size(); is++) {
+        const double sh = tb_shifts_[is];
+        auto res = [&](const TwoBeamEntry& e) { return e.r - e.th * sh; }; // um: theta [mrad] * shift [mm]
+        double sw = 0, swd = 0, nsl = 0, sdth = 0, nall = 0;
+        std::vector<std::array<double, 2>> used;
+        for(size_t k = 0; k + 1 < edges.size(); k++) {
+            std::vector<double> rd, rb;
+            double td = 0, tb = 0;
+            for(const auto& e : twobeam_entries_) {
+                if(e.x0 >= edges[k] && e.x0 < edges[k + 1]) {
+                    if(e.comp == 1) {
+                        rd.push_back(res(e));
+                        td += e.th;
+                    } else if(e.comp == 2) {
+                        rb.push_back(res(e));
+                        tb += e.th;
+                    }
+                }
+            }
+            if(static_cast<int>(rd.size()) < tb_min_tracks_ || static_cast<int>(rb.size()) < tb_min_tracks_) {
+                continue;
+            }
+            td /= static_cast<double>(rd.size());
+            tb /= static_cast<double>(rb.size());
+            s_shift = sh;
+            s_x0 = 0.5 * (edges[k] + edges[k + 1]);
+            s_nd = static_cast<int>(rd.size());
+            s_nb = static_cast<int>(rb.size());
+            s_rd = tmean(rd, s_erd);
+            s_rb = tmean(rb, s_erb);
+            s_td = td;
+            s_tb = tb;
+            s_dz = (s_rd - s_rb) / (td - tb);
+            s_edz = std::hypot(s_erd, s_erb) / std::fabs(td - tb);
+            s_used = (s_x0 - tb_slice_ / 2 >= tb_x0_min_) ? 1 : 0;
+            st->Fill();
+            sdth += td - tb;
+            nall += 1;
+            if(s_used) {
+                sw += 1. / (s_edz * s_edz);
+                swd += s_dz / (s_edz * s_edz);
+                used.push_back({s_dz, s_edz});
+                nsl += 1;
+            }
+            if(is == 0) {
+                const int ip = g->GetN();
+                g->SetPoint(ip, s_x0, s_dz);
+                g->SetPointError(ip, tb_slice_ / 2, s_edz);
+            }
+        }
+        q_shift = sh;
+        q_dz = sw > 0 ? swd / sw : 0.;
+        q_edz = sw > 0 ? 1. / std::sqrt(sw) : 0.;
+        q_chi2 = 0;
+        for(const auto& u : used) {
+            q_chi2 += (u[0] - q_dz) * (u[0] - q_dz) / (u[1] * u[1]);
+        }
+        q_ndf = static_cast<int>(nsl) - 1;
+        q_dth = nall > 0 ? sdth / nall : 0.;
+        std::vector<double> rd, rb;
+        double td = 0, tb = 0;
+        for(const auto& e : twobeam_entries_) {
+            if(e.comp == 1) {
+                rd.push_back(res(e));
+                td += e.th;
+            } else if(e.comp == 2) {
+                rb.push_back(res(e));
+                tb += e.th;
+            }
+        }
+        double e1 = 0, e2 = 0;
+        q_glob = (rd.empty() || rb.empty())
+                     ? 0.
+                     : (tmean(rd, e1) - tmean(rb, e2)) / (td / static_cast<double>(rd.size()) - tb / static_cast<double>(rb.size()));
+        rt->Fill();
+        lg << "  shift " << sh << " mm: dz = " << std::fixed << std::setprecision(3) << q_dz << " +- " << q_edz << " mm (chi2 "
+           << std::setprecision(1) << q_chi2 << "/" << q_ndf << ", no slicing " << std::setprecision(3) << q_glob << ")";
+    }
+    st->Write();
+    rt->Write();
+    g->Write();
+    LOG(STATUS) << lg.str();
+    directory->cd();
 }
 
 void AnalysisDUT::foldClusterSizeDistBySymmetry() {
