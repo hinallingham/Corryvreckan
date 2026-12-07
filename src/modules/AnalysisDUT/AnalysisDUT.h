@@ -196,12 +196,39 @@ namespace corryvreckan {
         };
         std::vector<BoxFitEntry> boxfit_entries_;
         bool boxfit_;
-        double boxfit_width_;         // [um], <= 0: free
+        double boxfit_width_;         // [um], <= 0: free (x; also y if only one value is given)
+        double boxfit_width_y_;       // [um], <= 0: free (y)
+        // box (x) (core + tail Gauss) fit, binned Poisson likelihood (CoreTailFit.hpp)
+        bool boxfit_coretail_;
+        double boxfit_coretail_range_;                 // [um]
+        std::vector<double> boxfit_coretail_range_var_; // [um]
+        std::vector<double> boxfit_coretail_width_syst_; // [um], x (, y)
+        std::vector<int> boxfit_coretail_ntail_;
+        bool boxfit_coretail_free_width_;
+        std::vector<double> boxfit_coretail_range_scan_; // [um]
         std::vector<int> boxfit_regions_;
         double boxfit_mean_window_;   // [um]
         int boxfit_min_region_entries_;
         double boxfit_range_min_, boxfit_range_max_, boxfit_nsigma_; // [um], [um], [-]
         void boxFitFinalize();
+
+        // s of the box (x) Gauss fit vs the PERPENDICULAR in-pixel position of the track (dut_s_vs_inpixel.py):
+        // s_x in bins of |v| (track y from the pixel centre), only DUT clusters 1 column wide; s_y vs |u|, 1 row wide.
+        // Residual = track - cluster centre (local), |r| < boxfit_inpixel_range, chip-region mean subtracted (as boxfit).
+        // Fit per bin: B + A/2 [erf((r-mu+w/2)/(sqrt2 s)) - erf((r-mu-w/2)/(sqrt2 s))], chi2 with sqrt(max(N, 1)),
+        // 1 um bins starting at mu - R, R = w/2 + 4 s, 3 iterations from the median; w fixed to the all-track free fit
+        // and free.
+        struct InPixelEntry {
+            float rx, ry;   // track - cluster centre, local [um]
+            float u, v;     // track in-pixel position (local, relative to the pixel centre) [um]
+            int col, row;   // cluster centre pixel (chip region)
+            int wcol, wrow; // cluster column / row width
+        };
+        std::vector<InPixelEntry> inpixel_entries_;
+        bool boxfit_inpixel_;
+        int boxfit_inpixel_bins_;
+        double boxfit_inpixel_range_; // [um]
+        void boxFitInPixelFinalize(TDirectory* bdir);
     };
 } // namespace corryvreckan
 

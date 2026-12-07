@@ -10,6 +10,8 @@
  */
 
 #include "AnalysisDUT.h"
+#include "CoreTailFit.hpp"
+#include <TGraphErrors.h>
 
 #include "objects/Cluster.hpp"
 #include "objects/Pixel.hpp"
@@ -50,6 +52,16 @@ AnalysisDUT::AnalysisDUT(Configuration& config, std::shared_ptr<Detector> detect
     config_.setDefault<double>("boxfit_range_min", Units::get<double>(60, "um"));
     config_.setDefault<double>("boxfit_range_max", Units::get<double>(150, "um"));
     config_.setDefault<double>("boxfit_nsigma", 4.);
+    config_.setDefault<bool>("boxfit_coretail", false);
+    config_.setDefault<bool>("boxfit_inpixel", false);
+    config_.setDefault<int>("boxfit_inpixel_bins", 6);
+    config_.setDefault<double>("boxfit_inpixel_range", Units::get<double>(150, "um"));
+    config_.setDefault<double>("boxfit_coretail_range", Units::get<double>(150, "um"));
+    config_.setDefaultArray<double>("boxfit_coretail_range_var", {Units::get<double>(80, "um")});
+    config_.setDefaultArray<double>("boxfit_coretail_width_syst", {0.});
+    config_.setDefaultArray<int>("boxfit_coretail_ntail", {0, 1});
+    config_.setDefault<bool>("boxfit_coretail_free_width", true);
+    config_.setDefaultArray<double>("boxfit_coretail_range_scan", {});
 
     time_cut_frameedge_ = config_.get<double>("time_cut_frameedge");
     spatial_cut_sensoredge_ = config_.get<double>("spatial_cut_sensoredge");
@@ -65,7 +77,41 @@ AnalysisDUT::AnalysisDUT(Configuration& config, std::shared_ptr<Detector> detect
     n_residual_bins_ = config_.get<int>("n_residual_bins");
     inpixel_clustersize_bins_ = config_.get<int>("inpixel_clustersize_bins");
     boxfit_ = config_.get<bool>("boxfit");
-    boxfit_width_ = Units::convert(config_.get<double>("boxfit_width"), "um");
+    {
+        auto wv = config_.getArray<double>("boxfit_width");
+        if(wv.empty() || wv.size() > 2) {
+            throw InvalidValueError(config_, "boxfit_width", "needs one value (x and y) or two values (x, y)");
+        }
+        boxfit_width_ = static_cast<double>(Units::convert(wv[0], "um"));
+        boxfit_width_y_ = static_cast<double>(Units::convert(wv.back(), "um"));
+    }
+    boxfit_coretail_ = config_.get<bool>("boxfit_coretail");
+    boxfit_inpixel_ = config_.get<bool>("boxfit_inpixel");
+    boxfit_inpixel_bins_ = config_.get<int>("boxfit_inpixel_bins");
+    boxfit_inpixel_range_ = static_cast<double>(Units::convert(config_.get<double>("boxfit_inpixel_range"), "um"));
+    boxfit_coretail_range_ = static_cast<double>(Units::convert(config_.get<double>("boxfit_coretail_range"), "um"));
+    for(auto v : config_.getArray<double>("boxfit_coretail_range_var")) {
+        boxfit_coretail_range_var_.push_back(static_cast<double>(Units::convert(v, "um")));
+    }
+    for(auto v : config_.getArray<double>("boxfit_coretail_width_syst")) {
+        boxfit_coretail_width_syst_.push_back(static_cast<double>(Units::convert(v, "um")));
+    }
+    if(boxfit_coretail_width_syst_.empty() || boxfit_coretail_width_syst_.size() > 2) {
+        throw InvalidValueError(config_, "boxfit_coretail_width_syst", "needs one value (x and y) or two values (x, y)");
+    }
+    boxfit_coretail_ntail_ = config_.getArray<int>("boxfit_coretail_ntail");
+    for(auto n : boxfit_coretail_ntail_) {
+        if(n < 0 || n > 2) {
+            throw InvalidValueError(config_, "boxfit_coretail_ntail", "only 0, 1 and 2 tails are implemented");
+        }
+    }
+    boxfit_coretail_free_width_ = config_.get<bool>("boxfit_coretail_free_width");
+    for(auto v : config_.getArray<double>("boxfit_coretail_range_scan")) {
+        boxfit_coretail_range_scan_.push_back(static_cast<double>(Units::convert(v, "um")));
+    }
+    if(boxfit_coretail_ && (boxfit_width_ <= 0 || boxfit_width_y_ <= 0)) {
+        throw InvalidValueError(config_, "boxfit_coretail", "needs a fixed box width (boxfit_width > 0 for x and y)");
+    }
     boxfit_regions_ = config_.getArray<int>("boxfit_regions");
     if(boxfit_regions_.size() != 2 || boxfit_regions_[0] < 0 || boxfit_regions_[1] < 0) {
         throw InvalidValueError(config_, "boxfit_regions", "needs two non-negative numbers (columns, rows); 0 0 = no correction");
@@ -1008,6 +1054,20 @@ StatusCode AnalysisDUT::run(const std::shared_ptr<Clipboard>& clipboard) {
                 be.tie = tie;
                 boxfit_entries_.push_back(be);
             }
+            if(boxfit_ && boxfit_inpixel_) {
+                auto lint = m_detector->getLocalIntercept(track.get());
+                auto ipx = m_detector->inPixel(lint);
+                InPixelEntry ie{};
+                ie.rx = static_cast<float>((lint.X() - assoc_cluster->local().x()) * 1000.);
+                ie.ry = static_cast<float>((lint.Y() - assoc_cluster->local().y()) * 1000.);
+                ie.u = static_cast<float>(ipx.X() * 1000.);
+                ie.v = static_cast<float>(ipx.Y() * 1000.);
+                ie.col = static_cast<int>(std::lround(assoc_cluster->column()));
+                ie.row = static_cast<int>(std::lround(assoc_cluster->row()));
+                ie.wcol = static_cast<int>(assoc_cluster->columnWidth());
+                ie.wrow = static_cast<int>(assoc_cluster->rowWidth());
+                inpixel_entries_.push_back(ie);
+            }
             residualsPos_global->Fill(global_pos_diff_um);
             residualsPosVsresidualsTime_global->Fill(time_distance, global_pos_diff_um);
 
@@ -1463,6 +1523,44 @@ void AnalysisDUT::boxFitFinalize() {
     tree->Branch("corr_sw", &t_corr_sw);
 
     LOG(STATUS) << "Box (x) Gauss fits of the DUT residuals [um] (w " << (boxfit_width_ > 0 ? "fixed" : "free") << "):";
+    // core + tail results
+    auto* cttree = new TTree("coretail_results", "box (x) (core + tail Gauss) Poisson-likelihood fit results (um)");
+    std::string c_variant, c_kind;
+    char c_axis[2] = "x";
+    int c_corrected = 0, c_ntail = 1, c_wfree = 0, c_ndf = 0;
+    double c_n = 0, c_R = 0, c_w = 0, c_dw = 0, c_mu = 0, c_s = 0, c_ds = 0, c_st = 0, c_dst = 0, c_st2 = 0, c_f = 0, c_df = 0,
+           c_bc = 0, c_chi2 = 0, c_pval = 0, c_out = 0, c_s_rvar = 0, c_syst_r = 0, c_s_wm = 0, c_s_wp = 0, c_syst_w = 0,
+           c_Ac = 0, c_At = 0;
+    cttree->Branch("variant", &c_variant);
+    cttree->Branch("axis", c_axis, "axis/C");
+    cttree->Branch("corrected", &c_corrected);
+    cttree->Branch("kind", &c_kind);
+    cttree->Branch("ntail", &c_ntail);
+    cttree->Branch("w_free", &c_wfree);
+    cttree->Branch("entries", &c_n);
+    cttree->Branch("range", &c_R);
+    cttree->Branch("w", &c_w);
+    cttree->Branch("dw", &c_dw);
+    cttree->Branch("mu", &c_mu);
+    cttree->Branch("s_core", &c_s);
+    cttree->Branch("ds_core", &c_ds);
+    cttree->Branch("s_tail", &c_st);
+    cttree->Branch("ds_tail", &c_dst);
+    cttree->Branch("s_tail2", &c_st2);
+    cttree->Branch("A_core", &c_Ac);
+    cttree->Branch("A_tail", &c_At);
+    cttree->Branch("f", &c_f);
+    cttree->Branch("df", &c_df);
+    cttree->Branch("chi2_bc", &c_bc);
+    cttree->Branch("chi2", &c_chi2);
+    cttree->Branch("ndf", &c_ndf);
+    cttree->Branch("pval", &c_pval);
+    cttree->Branch("frac_out", &c_out);
+    cttree->Branch("s_core_range_var", &c_s_rvar);
+    cttree->Branch("syst_range", &c_syst_r);
+    cttree->Branch("s_core_w_minus", &c_s_wm);
+    cttree->Branch("s_core_w_plus", &c_s_wp);
+    cttree->Branch("syst_w", &c_syst_w);
     for(const auto& v : variants) {
         TDirectory* vdir = bdir->mkdir(v.name.c_str());
         vdir->cd();
@@ -1533,7 +1631,8 @@ void AnalysisDUT::boxFitFinalize() {
                 t_variant = v.name;
                 t_axis[0] = an[0];
                 t_corrected = corr;
-                t_wfixed = boxfit_width_ > 0 ? 1 : 0;
+                const double wax = ax == 0 ? boxfit_width_ : boxfit_width_y_;
+                t_wfixed = wax > 0 ? 1 : 0;
                 t_n = h->GetEntries();
                 if(h->GetEntries() < 100) {
                     h->Write();
@@ -1543,7 +1642,7 @@ void AnalysisDUT::boxFitFinalize() {
                 const double p0 = ax == 0 ? Units::convert(pitch.X(), "um") : Units::convert(pitch.Y(), "um");
                 double mu = 0, prob = 0.5;
                 h->GetQuantiles(1, &mu, &prob);
-                double s = 6., w = boxfit_width_ > 0 ? boxfit_width_ : p0, R = boxfit_range_min_;
+                double s = 6., w = wax > 0 ? wax : p0, R = boxfit_range_min_;
                 auto* f = new TF1(("boxgauss_" + hn).c_str(), boxGauss, -500, 500, 5);
                 f->SetParNames("A", "mu", "s", "w", "B");
                 f->SetNpx(2000);
@@ -1552,8 +1651,8 @@ void AnalysisDUT::boxFitFinalize() {
                     R = std::clamp(w / 2. + boxfit_nsigma_ * s, boxfit_range_min_, boxfit_range_max_);
                     f->SetRange(mu - R, mu + R);
                     f->SetParameters(h->GetMaximum(), mu, s, w, 0.);
-                    if(boxfit_width_ > 0) {
-                        f->FixParameter(3, boxfit_width_);
+                    if(wax > 0) {
+                        f->FixParameter(3, wax);
                     }
                     fr = h->Fit(f, "QSRN");
                     mu = f->GetParameter(1);
@@ -1569,13 +1668,112 @@ void AnalysisDUT::boxFitFinalize() {
                 t_s = std::fabs(f->GetParameter(2));
                 t_ds = f->GetParError(2) * scale;
                 t_w = f->GetParameter(3);
-                t_dw = boxfit_width_ > 0 ? 0. : f->GetParError(3) * scale;
+                t_dw = wax > 0 ? 0. : f->GetParError(3) * scale;
                 t_B = f->GetParameter(4);
                 t_chi2 = chi2;
                 t_ndf = ndf;
                 t_range = R;
-                t_corr_sw = (boxfit_width_ > 0 || !fr.Get() || fr->Status() != 0) ? 0. : fr->Correlation(2, 3);
+                t_corr_sw = (wax > 0 || !fr.Get() || fr->Status() != 0) ? 0. : fr->Correlation(2, 3);
                 tree->Fill();
+
+                // ---- box (x) (core + tail) Poisson-likelihood fits (CoreTailFit.hpp) ----
+                if(boxfit_coretail_) {
+                    std::vector<double> hx, hy;
+                    for(int b = 1; b <= h->GetNbinsX(); ++b) {
+                        hx.push_back(h->GetBinCenter(b));
+                        hy.push_back(h->GetBinContent(b));
+                    }
+                    const double wsys = ax == 0 ? boxfit_coretail_width_syst_.front() : boxfit_coretail_width_syst_.back();
+                    auto fill_row = [&](const coretail::Result& r, const std::string& kind) {
+                        c_variant = v.name;
+                        c_axis[0] = an[0];
+                        c_corrected = corr;
+                        c_kind = kind;
+                        c_ntail = r.ntail;
+                        c_wfree = r.wfree ? 1 : 0;
+                        c_n = r.n;
+                        c_R = r.range;
+                        c_w = r.w;
+                        c_dw = r.dw;
+                        c_mu = r.mu;
+                        c_s = r.s_core;
+                        c_ds = r.ds_core;
+                        c_st = r.s_tail;
+                        c_dst = r.ds_tail;
+                        c_st2 = (r.ntail == 2 && r.q.size() > 5) ? r.q[5] : 0.;
+                        c_Ac = r.A_core;
+                        c_At = r.A_tail;
+                        c_f = r.f;
+                        c_df = r.df;
+                        c_bc = r.chi2_bc;
+                        c_chi2 = r.chi2;
+                        c_ndf = r.ndf;
+                        c_pval = r.pval;
+                        c_out = r.frac_out;
+                        cttree->Fill();
+                        c_s_rvar = c_syst_r = c_s_wm = c_s_wp = c_syst_w = 0;
+                    };
+                    for(auto nt : boxfit_coretail_ntail_) {
+                        auto r = coretail::fit(hx, hy, nt, wax, boxfit_coretail_range_);
+                        if(!r.ok) {
+                            continue;
+                        }
+                        if(nt == 1) {
+                            // systematics of the nominal fit: range (max |s(R_var) - s(R)|) and box width (w +- dw)
+                            c_syst_r = 0;
+                            c_s_rvar = r.s_core;
+                            for(auto rv : boxfit_coretail_range_var_) {
+                                auto rr = coretail::fit(hx, hy, 1, wax, rv);
+                                if(rr.ok && std::fabs(rr.s_core - r.s_core) >= c_syst_r) {
+                                    c_syst_r = std::fabs(rr.s_core - r.s_core);
+                                    c_s_rvar = rr.s_core;
+                                }
+                            }
+                            c_s_wm = c_s_wp = r.s_core;
+                            if(wsys > 0) {
+                                auto rm = coretail::fit(hx, hy, 1, wax - wsys, boxfit_coretail_range_);
+                                auto rp = coretail::fit(hx, hy, 1, wax + wsys, boxfit_coretail_range_);
+                                c_s_wm = rm.s_core;
+                                c_s_wp = rp.s_core;
+                            }
+                            c_syst_w = std::max(std::fabs(c_s_wm - r.s_core), std::fabs(c_s_wp - r.s_core));
+                            // fitted function, drawn with the histogram
+                            auto* fct = new TF1(("coretail_" + hn).c_str(),
+                                                [r](const double* xx, const double*) {
+                                                    double val = r.q[0] * coretail::box(xx[0], r.q[1], r.q[2], r.w);
+                                                    for(int i = 0; i < r.ntail; ++i) {
+                                                        val += r.q[static_cast<size_t>(4 + 2 * i)] *
+                                                               coretail::box(xx[0], r.q[1], r.q[static_cast<size_t>(3 + 2 * i)], r.w);
+                                                    }
+                                                    return val;
+                                                },
+                                                r.mu0 - r.range,
+                                                r.mu0 + r.range,
+                                                0);
+                            fct->SetNpx(2000);
+                            fct->SetLineColor(kBlue);
+                            h->GetListOfFunctions()->Add(fct);
+                            LOG(STATUS) << "  " << v.name << " " << an << (corr ? " corrected" : "          ")
+                                        << "  core+tail (Poisson, R " << r.range << "): s_core " << r.s_core << " +- " << r.ds_core
+                                        << " (range " << c_syst_r << ", w " << c_syst_w << ")  s_tail " << r.s_tail << "  f "
+                                        << r.f << " +- " << r.df << "  chi2/ndf " << r.chi2 << "/" << r.ndf << "  p " << r.pval;
+                        }
+                        fill_row(r, nt == 1 ? "nominal" : (nt == 0 ? "one_gauss" : "two_tails"));
+                    }
+                    if(boxfit_coretail_free_width_) {
+                        // free box width (as dut_residual_w_determination.py: errors not scaled by chi2/ndf)
+                        auto r = coretail::fit(hx, hy, 1, wax, boxfit_coretail_range_, true, false);
+                        if(r.ok) {
+                            fill_row(r, "free_width");
+                        }
+                    }
+                    for(auto R_ : boxfit_coretail_range_scan_) {
+                        auto r = coretail::fit(hx, hy, 1, wax, R_);
+                        if(r.ok) {
+                            fill_row(r, "range_scan");
+                        }
+                    }
+                }
                 h->Write();
                 LOG(STATUS) << "  " << v.name << " " << an << (corr ? " corrected" : "          ") << "  N " << t_n
                             << "  s " << t_s << " +- " << t_ds << "  w " << t_w << " +- " << t_dw << "  mu " << t_mu
@@ -1585,5 +1783,146 @@ void AnalysisDUT::boxFitFinalize() {
     }
     bdir->cd();
     tree->Write();
+    if(boxfit_coretail_) {
+        cttree->Write();
+    } else {
+        delete cttree;
+    }
+    if(boxfit_inpixel_) {
+        boxFitInPixelFinalize(bdir);
+    }
     directory->cd();
+}
+
+void AnalysisDUT::boxFitInPixelFinalize(TDirectory* bdir) {
+    TDirectory* idir = bdir->mkdir("inpixel");
+    idir->cd();
+    const auto pitch = m_detector->getPitch();
+    const auto npix = m_detector->nPixels();
+    const int nrc = boxfit_regions_[0], nrr = boxfit_regions_[1];
+    const bool correct = (nrc > 0 && nrr > 0);
+    // per-entry tree (residuals before / after the region correction), for cross-checks
+    auto* etree = new TTree("entries", "in-pixel study: one entry per associated track and axis (um)");
+    char e_axis[2] = "x";
+    float e_r = 0, e_rraw = 0, e_v = 0;
+    int e_col = 0, e_row = 0;
+    etree->Branch("axis", e_axis, "axis/C");
+    etree->Branch("r", &e_r);
+    etree->Branch("r_raw", &e_rraw);
+    etree->Branch("v", &e_v);
+    etree->Branch("col", &e_col);
+    etree->Branch("row", &e_row);
+    auto* rtree = new TTree("results", "box (x) Gauss s vs perpendicular in-pixel position (um)");
+    int r_bin = -1, r_wfixed = 0, r_ndf = 0;
+    char r_axis[2] = "x";
+    double r_lo = 0, r_hi = 0, r_s = 0, r_ds = 0, r_w = 0, r_dw = 0, r_mu = 0, r_chi2 = 0, r_n = 0, r_A = 0, r_B = 0;
+    rtree->Branch("axis", r_axis, "axis/C");
+    rtree->Branch("bin", &r_bin);
+    rtree->Branch("lo", &r_lo);
+    rtree->Branch("hi", &r_hi);
+    rtree->Branch("w_fixed", &r_wfixed);
+    rtree->Branch("entries", &r_n);
+    rtree->Branch("A", &r_A);
+    rtree->Branch("B", &r_B);
+    rtree->Branch("mu", &r_mu);
+    rtree->Branch("s", &r_s);
+    rtree->Branch("ds", &r_ds);
+    rtree->Branch("w", &r_w);
+    rtree->Branch("dw", &r_dw);
+    rtree->Branch("chi2", &r_chi2);
+    rtree->Branch("ndf", &r_ndf);
+    for(int ax = 0; ax < 2; ++ax) {
+        const char* an = ax == 0 ? "x" : "y";
+        const double P = static_cast<double>(Units::convert(ax == 0 ? pitch.Y() : pitch.X(), "um"));  // perpendicular pitch
+        std::vector<double> r, v;
+        std::vector<int> reg;
+        std::vector<const InPixelEntry*> src;
+        for(const auto& e : inpixel_entries_) {
+            const double rr = ax == 0 ? e.rx : e.ry;
+            if((ax == 0 ? e.wcol : e.wrow) != 1 || !(std::fabs(rr) < boxfit_inpixel_range_)) {
+                continue;
+            }
+            r.push_back(rr);
+            v.push_back(std::fabs(ax == 0 ? e.v : e.u));
+            const int ic = std::clamp(e.col * nrc / std::max(npix.X(), 1), 0, std::max(nrc - 1, 0));
+            const int ir = std::clamp(e.row * nrr / std::max(npix.Y(), 1), 0, std::max(nrr - 1, 0));
+            reg.push_back(ic * std::max(nrr, 1) + ir);
+            src.push_back(&e);
+        }
+        std::vector<double> rraw = r;
+        if(correct) {
+            // region mean (|r| < boxfit_mean_window, >= boxfit_min_region_entries) minus the overall mean
+            double gs = 0, gc = 0;
+            std::vector<double> sum(static_cast<size_t>(nrc * nrr), 0.), cnt(sum.size(), 0.);
+            for(size_t i = 0; i < r.size(); ++i) {
+                if(std::fabs(r[i]) < boxfit_mean_window_) {
+                    gs += r[i];
+                    gc += 1;
+                    sum[static_cast<size_t>(reg[i])] += r[i];
+                    cnt[static_cast<size_t>(reg[i])] += 1;
+                }
+            }
+            const double g = gc > 0 ? gs / gc : 0.;
+            for(size_t i = 0; i < r.size(); ++i) {
+                const auto k = static_cast<size_t>(reg[i]);
+                if(cnt[k] >= boxfit_min_region_entries_) {
+                    r[i] -= sum[k] / cnt[k] - g;
+                }
+            }
+        }
+        for(size_t i = 0; i < r.size(); ++i) {
+            e_axis[0] = an[0];
+            e_r = static_cast<float>(r[i]);
+            e_rraw = static_cast<float>(rraw[i]);
+            e_v = static_cast<float>(v[i]);
+            e_col = src[i]->col;
+            e_row = src[i]->row;
+            etree->Fill();
+        }
+        auto store = [&](const coretail::BoxChi2Result& f, int bin, double lo, double hi, bool wfixed) {
+            r_axis[0] = an[0];
+            r_bin = bin;
+            r_lo = lo;
+            r_hi = hi;
+            r_wfixed = wfixed ? 1 : 0;
+            r_n = f.n;
+            r_A = f.A;
+            r_B = f.B;
+            r_mu = f.mu;
+            r_s = f.s;
+            r_ds = f.ds;
+            r_w = f.w;
+            r_dw = f.dw;
+            r_chi2 = f.chi2;
+            r_ndf = f.ndf;
+            rtree->Fill();
+        };
+        auto allfree = coretail::boxChi2Fit(r, 0.);
+        auto allfix = coretail::boxChi2Fit(r, allfree.w);
+        store(allfree, -1, 0., P / 2., false);
+        store(allfix, -1, 0., P / 2., true);
+        auto* g = new TGraphErrors();
+        g->SetName((std::string("s_vs_inpixel_") + an).c_str());
+        g->SetTitle((std::string("s_") + an + " (w fixed " + std::to_string(allfree.w) + " um) vs |" + (ax == 0 ? "v" : "u") +
+                     "|;|track position perpendicular| from the pixel centre [um];s [um]")
+                        .c_str());
+        for(int b = 0; b < boxfit_inpixel_bins_; ++b) {
+            const double lo = P / 2. * b / boxfit_inpixel_bins_, hi = P / 2. * (b + 1) / boxfit_inpixel_bins_;
+            std::vector<double> rb;
+            for(size_t i = 0; i < r.size(); ++i) {
+                if(v[i] >= lo && v[i] < hi) rb.push_back(r[i]);
+            }
+            auto ffix = coretail::boxChi2Fit(rb, allfree.w);
+            auto ffree = coretail::boxChi2Fit(rb, 0.);
+            store(ffix, b, lo, hi, true);
+            store(ffree, b, lo, hi, false);
+            g->SetPoint(b, 0.5 * (lo + hi), ffix.s);
+            g->SetPointError(b, 0.5 * (hi - lo), ffix.ds);
+        }
+        g->Write();
+        LOG(STATUS) << "  in-pixel " << an << ": " << r.size() << " tracks, all: s " << allfree.s << " w " << allfree.w;
+    }
+    etree->Write();
+    rtree->Write();
+    bdir->cd();
 }
