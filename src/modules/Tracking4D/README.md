@@ -18,6 +18,15 @@ All combinations of clusters in the first and the last hit detector plane are co
 Clusters in further detectors are consecutively added if they are within the spatial cuts (in local coordinates) and time cuts, updating the reference track at each stage.
 The DUT plane can be excluded from the track finding.
 
+By construction, a track built from exactly two reference planes (e.g. two telescope planes with the DUT excluded) has
+zero degrees of freedom: the fitted line always passes exactly through both points, so `chi2`/`chi2/ndof` is always zero
+and cannot be used to reject an incorrectly paired combination when several clusters are present on both reference
+planes in the same event. The optional `seed_spatial_cut_abs` (see below) addresses this specific case by cutting on the
+difference in global position between the two reference clusters (`Deltax = x1 - x2`, `Deltay = y1 - y2`) instead,
+using the beam direction as the discriminating information rather than track redundancy. It has no effect, and is not
+needed, for setups with three or more planes actually participating in the fit, since `chi2` already discriminates
+combinations there.
+
 ### Parameters
 
 * `time_cut_rel`: Factor by which the `time_resolution` of each detector plane will be multiplied, either the `time_resolution` of the first plane in Z or the current telescope plane, whichever is largest. This calculated value is then used as the maximum time difference allowed between clusters and a track for association to the track. This allows the time cuts between different planes to be detector appropriate. By default, a relative time cut is applied. Absolute and relative time cuts are mutually exclusive. Defaults to `3.0`.
@@ -39,6 +48,9 @@ The DUT plane can be excluded from the track finding.
 * `reject_by_roi`: If true, tracks intercepting any detector outside its ROI will be rejected. Defaults to `false`.
 * `unique_cluster_usage`: Only use a cluster for one track - in the case of multiple assignments, the track with the best chi2/ndof is kept. Defaults to `false`
 * `max_plot_chi2`: Option to define the maximum chi2 in plots for chi2 and chi2/ndof - with an ill-aligned telescope, this is necessary for an initial alignment step. Defaults to `50.0`
+* `seed_spatial_cut_abs`: Optional absolute half-width (x and y) of a window cut on the difference in global position between the two reference-plane clusters used to seed the track (`Deltax = x1 - x2`, `Deltay = y1 - y2`). Only active if set; disabled by default. Intended for setups where the track is built from exactly two reference planes, where `chi2` has zero degrees of freedom and therefore cannot discriminate between correct and incorrectly paired combinations (see description above). The window center and width should be determined beforehand from the `seedDeltaX_allPairs`/`seedDeltaY_allPairs` histograms (fit the narrow true-pair peak to get its mean and width, then choose e.g. 3-5 standard deviations). If, for a given event, more than one candidate pair passes the window and they share a cluster, there is no information available to disambiguate them, so the whole event is dropped (this count is reported via `LOG(STATUS)` at the end of the run).
+* `seed_spatial_offset`: Optional center (x and y) of the `seed_spatial_cut_abs` window, i.e. the expected `Deltax`/`Deltay` for correctly paired clusters. This is generally *not* zero, since it absorbs the mean beam incidence angle and any residual alignment offset between the two reference planes. Defaults to `0um, 0um`. Only used if `seed_spatial_cut_abs` is set.
+* `correlation_time_binning`: Bin width of the `CorrelationTime_ref` histograms (see below). The histogram range is fixed at +/-100ns. Defaults to `0.2ns`.
 
 ### Plots produced
 
@@ -47,11 +59,23 @@ The following plots are produced only once:
 * Histograms of the track chi2 and track chi2/ndf
 * Histogram of the clusters per track, and tracks per event
 * Histograms of the track angle with respect to the X/Y-axis
+* For every detector other than the reference-role (`role = "reference"`) detector, per-detector `CorrelationX_ref`/`CorrelationY_ref`/`CorrelationTime_ref` histograms: the difference between the reference detector's cluster and this detector's cluster (raw cluster position/time, not the track-fit residual), filled once per accepted track, i.e. after all cuts from this and upstream modules. `CorrelationTime_ref`'s bin width is set by `correlation_time_binning`.
+
+If `seed_spatial_cut_abs` is set, the following diagnostic histograms are also produced, to determine the window
+parameters and check for mis-pairing contamination:
+
+* `seedDeltaX_allPairs`/`seedDeltaY_allPairs`: distribution of `Deltax`/`Deltay` for all candidate reference pairs passing the time cut, before the spatial window cut. Expected to show a narrow true-pair peak on top of a broad pedestal from mis-paired combinations. At the end of the run, two red dashed `TLine`s marking the currently configured window (`seed_spatial_offset` +/- `seed_spatial_cut_abs`) are attached, so the peak position/width can be compared visually against where the cut sits.
+* `seedDeltaX_mult1`/`seedDeltaY_mult1`: the same, restricted to events with exactly one cluster on each reference plane, i.e. events with no combinatorial ambiguity at all. This is a pure true-pair template for comparison, and is automatically fit with a single Gaussian (`->Fit("gaus")`) at the end of the run; the fitted mean/sigma is what `seed_spatial_offset`/`seed_spatial_cut_abs` should be based on.
+* `seedDeltaX_multGE2`/`seedDeltaY_multGE2`: the complement of the above, restricted to events with two or more clusters on either reference plane, i.e. the population where mis-pairing is actually possible. Automatically fit with a Gaussian (seeded from the `_mult1` fit) plus a constant pedestal (`gaus(0)+pol0(3)`), to separate the true-pair peak from the mis-pairing contamination and estimate the mixing fraction.
+* `seedDeltaXY_allPairs`: 2D distribution of `Deltax` vs `Deltay` for all candidate pairs, showing the true-pair cluster and the broad mis-pairing background jointly. A red `TBox` marking the configured 2D window is attached at the end of the run.
+* `seedEvents_accepted`/`seedEvents_ambiguous`/`seedEvents_windowFail`: number of events, versus event multiplicity (`max` of the cluster counts on the two reference planes), broken down by outcome - an accepted seed pair (track(s) built), the whole event dropped due to an ambiguous match, or no candidate pair passing the window/time cut at all. Draw these three stacked (e.g. with `THStack`) to see the loss breakdown as a function of multiplicity; `seedEvents_ambiguous` should be empty at multiplicity 1 (no combinatorics possible there), and should grow with multiplicity.
 
 For each detector, the following plots are produced:
 
 * Histograms of the track residual in X/Y for various cluster sizes (1-3)
 * Histograms with the pointing resolution on each detector
+* If `seed_spatial_cut_abs` is set: `seedClusterDistance_accepted`/`seedClusterDistance_rejected` - distribution of the distance between clusters on this plane in the same event, for events with multiplicity >= 2 on this plane, split by whether the event was accepted or dropped as ambiguous. A sharp excess at a few pixels' distance in the rejected distribution indicates cluster splitting (a clustering configuration issue) rather than genuine two-particle events; a distribution at the beam-size scale with no such excess indicates the ambiguity cut is correctly dropping genuinely unresolvable close-by two-particle events.
+* If `seed_spatial_cut_abs` is set, for DUT planes only: `seedRejectedIntersects` - global intercept map of the straight line through each candidate pair belonging to an ambiguous-dropped event. Compare against the existing `global_intersect` map (accepted tracks) - if the ratio of the two maps is flat, the ambiguity cut has no effect on the efficiency map; a peak at the beam center is expected from the electron density profile and is not by itself a problem, as discussed for the position-dependence of the ambiguity cut.
 
 ### Usage
 
@@ -63,4 +87,17 @@ time_cut_abs = 200ns
 exclude_dut = true
 require_detectors = "ExampleDetector_0", "ExampleDetector_1"
 track_model = "straightline"
+```
+
+Two-reference-plane setup, using the seed spatial window instead of relying on `chi2` (see description above):
+
+```toml
+[Tracking4D]
+min_hits_on_track = 2
+require_detectors = "ExampleDetector_0", "ExampleDetector_1"
+time_cut_abs = 10ns
+exclude_dut = true
+# determine from seedDeltaX_allPairs/seedDeltaY_allPairs first, then set these two:
+seed_spatial_offset = 5um, -2um
+seed_spatial_cut_abs = 100um, 100um
 ```

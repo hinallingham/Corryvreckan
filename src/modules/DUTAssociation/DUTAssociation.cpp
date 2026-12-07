@@ -10,6 +10,11 @@
  */
 
 #include "DUTAssociation.h"
+
+#include <optional>
+
+#include <TDirectory.h>
+
 #include "tools/cuts.h"
 
 using namespace corryvreckan;
@@ -32,18 +37,25 @@ DUTAssociation::DUTAssociation(Configuration& config, std::shared_ptr<Detector> 
     }
 
     config_.setDefault<double>("charge_cut", 0.0);
+    config_.setDefault<double>("time_cut_mean", 0.0);
 
-    // timing cut, relative (x * time_resolution) or absolute:
+    // timing cut, relative (x * time_resolution) or absolute, as a half width around time_cut_mean
+    // (time_cut_mean = expected t_track - t_cluster, e.g. a DUT time offset; 0 = the original symmetric cut):
     time_cut_ = corryvreckan::calculate_cut<double>("time_cut", config_, m_detector);
+    time_cut_mean_ = config_.get<double>("time_cut_mean");
 
     // spatial cut, relative (x * spatial_resolution) or absolute:
     spatial_cut_ = corryvreckan::calculate_cut<XYVector>("spatial_cut", config_, m_detector);
     use_cluster_centre_ = config_.get<bool>("use_cluster_centre");
     elliptic_cut_ = config_.get<bool>("elliptic_cut", true);
 
+    // Bit noisy associated mode: optional, only active if present in the config
+    bitnoise_matrix_ = config_.getMatrix<double>("bitnoise_matrix", {});
+
     charge_cut_ = config_.get<double>("charge_cut");
 
     LOG(DEBUG) << "time_cut = " << Units::display(time_cut_, {"ms", "us", "ns"});
+    LOG(DEBUG) << "time_cut_mean = " << Units::display(time_cut_mean_, {"ms", "us", "ns"});
     LOG(DEBUG) << "spatial_cut = " << Units::display(spatial_cut_, {"um", "mm"});
     LOG(DEBUG) << "charge_cut = " << charge_cut_;
     LOG(DEBUG) << "use_cluster_centre = " << use_cluster_centre_;
@@ -112,10 +124,165 @@ void DUTAssociation::initialize() {
                        500,
                        -m_detector->getSize().X(),
                        m_detector->getSize().X());
+
+    // Zoomed-in version of hDist2D around the actual cut region, since the sensor-wide binning above (typically tens of
+    // um/bin) is too coarse to judge whether the distribution flattens out (accidental background) or keeps a real tail
+    // near the configured spatial cut.
+    const double fine_range_factor = 5.0;
+    const int fine_nbins = 200;
+    hDist2D_fine = new TH2D("hDist_trackCluster_2D_fine",
+                            "2D distance between cluster center and track (zoomed around cut); dx [mm]; dy [mm] ",
+                            fine_nbins,
+                            -fine_range_factor * spatial_cut_.x(),
+                            fine_range_factor * spatial_cut_.x(),
+                            fine_nbins,
+                            -fine_range_factor * spatial_cut_.y(),
+                            fine_range_factor * spatial_cut_.y());
+
+    // Same as hDist2D_fine, but only filled for events where the DUT has 2 or more clusters, to check whether the
+    // satellite structure is correlated with high-occupancy (multi-cluster) events.
+    hDist2D_fine_multiCluster = new TH2D("hDist_trackCluster_2D_fine_multiCluster",
+                                         "2D distance between cluster center and track, DUT clusters>=2 in event "
+                                         "(zoomed around cut); dx [mm]; dy [mm] ",
+                                         fine_nbins,
+                                         -fine_range_factor * spatial_cut_.x(),
+                                         fine_range_factor * spatial_cut_.x(),
+                                         fine_nbins,
+                                         -fine_range_factor * spatial_cut_.y(),
+                                         fine_range_factor * spatial_cut_.y());
+    hDist2D_fine_singleCluster = new TH2D("hDist_trackCluster_2D_fine_singleCluster",
+                                         "2D distance between cluster center and track, DUT clusters=1 in event "
+                                         "(zoomed around cut); dx [mm]; dy [mm] ",
+                                         fine_nbins,
+                                         -fine_range_factor * spatial_cut_.x(),
+                                         fine_range_factor * spatial_cut_.x(),
+                                         fine_nbins,
+                                         -fine_range_factor * spatial_cut_.y(),
+                                         fine_range_factor * spatial_cut_.y());
+
+    // Same sensor-wide range as hDist2D, but binned at the same bin width as hDist2D_fine so the "closest cluster
+    // only" distribution can be compared bin-for-bin against the all-combinations view.
+    // Bin width shrinks as spatial_cut tightens, so for a small spatial_cut_abs (e.g. tens of um) covering the
+    // full sensor at that bin width would need hundreds of millions of cells -- clamp to keep the histogram's
+    // memory bounded regardless of the configured cut.
+    const int max_closest_nbins = 2000;
+    const int closest_nbins_x = std::min(
+        max_closest_nbins,
+        static_cast<int>(std::round(m_detector->getSize().X() * fine_nbins / (fine_range_factor * spatial_cut_.x()))));
+    const int closest_nbins_y = std::min(
+        max_closest_nbins,
+        static_cast<int>(std::round(m_detector->getSize().Y() * fine_nbins / (fine_range_factor * spatial_cut_.y()))));
+    hDist2D_closest = new TH2D("hDist_trackCluster_2D_closest",
+                               "2D distance between closest associated cluster and track, one entry per track; dx [mm]; "
+                               "dy [mm] ",
+                               closest_nbins_x,
+                               -m_detector->getSize().X(),
+                               m_detector->getSize().X(),
+                               closest_nbins_y,
+                               -m_detector->getSize().Y(),
+                               m_detector->getSize().Y());
+
+    // Hit maps of clusters and pixels associated to a track
+    hClusterHitMap = new TH2D("hClusterHitMap",
+                              (m_detector->getName() + ": hit map of associated clusters;column;row").c_str(),
+                              m_detector->nPixels().X(),
+                              -0.5,
+                              m_detector->nPixels().X() - 0.5,
+                              m_detector->nPixels().Y(),
+                              -0.5,
+                              m_detector->nPixels().Y() - 0.5);
+    hPixelHitMap = new TH2D("hPixelHitMap",
+                            (m_detector->getName() + ": hit map of pixels in associated clusters;column;row").c_str(),
+                            m_detector->nPixels().X(),
+                            -0.5,
+                            m_detector->nPixels().X() - 0.5,
+                            m_detector->nPixels().Y(),
+                            -0.5,
+                            m_detector->nPixels().Y() - 0.5);
+
     // Nr of associated clusters per track
     title = m_detector->getName() + ": number of associated clusters per track;associated clusters;events";
     hNoAssocCls = new TH1F("no_assoc_cls", title.c_str(), 10, -0.5, 9.5);
     LOG(DEBUG) << "DUT association time cut = " << Units::display(time_cut_, {"ms", "ns"});
+
+    // TEMPORARY: investigation-only histograms per satellite-structure region (see DUTAssociation.h)
+    {
+        TDirectory* directory = getROOTDirectory();
+        TDirectory* debug_dir = directory->mkdir("debug_satellite_structure");
+        debug_dir->cd();
+        auto n_regions = static_cast<size_t>(DebugRegion::N_REGIONS);
+        for(size_t i = 0; i < n_regions; i++) {
+            std::string suffix = kDebugRegionNames[i];
+            hDebugClusterSize_byRegion.push_back(new TH1D(("hDebugClusterSize_" + suffix).c_str(),
+                                                          ("cluster size, region " + suffix + ";cluster size;entries").c_str(),
+                                                          20,
+                                                          -0.5,
+                                                          19.5));
+            hDebugHitMap_byRegion.push_back(new TH2D(("hDebugHitMap_" + suffix).c_str(),
+                                                     ("cluster hitmap, region " + suffix + ";col;row").c_str(),
+                                                     m_detector->nPixels().X(),
+                                                     -0.5,
+                                                     m_detector->nPixels().X() - 0.5,
+                                                     m_detector->nPixels().Y(),
+                                                     -0.5,
+                                                     m_detector->nPixels().Y() - 0.5));
+            hDebugTiming_byRegion.push_back(new TH1D(("hDebugTiming_" + suffix).c_str(),
+                                                     ("track-cluster time diff, region " + suffix + ";time_{track}-time_{hit} [ns];entries")
+                                                         .c_str(),
+                                                     400,
+                                                     -200,
+                                                     200));
+            hDebugFineTime_byRegion.push_back(new TH1D(("hDebugFineTime_" + suffix).c_str(),
+                                                       ("fine time within 25ns bcid window, region " + suffix +
+                                                        ";winid*3.125+phase*0.39 [ns];entries")
+                                                           .c_str(),
+                                                       250,
+                                                       0,
+                                                       25));
+        }
+
+        // TEMPORARY: hit maps of the OTHER detectors' clusters (see DUTAssociation.h) are booked lazily in
+        // run(), the first time each other detector name is seen -- per-detector modules like this one don't
+        // get the full detector list, so we can't enumerate them here. Just keep a handle to this directory.
+        debug_dir_ = debug_dir;
+
+        directory->cd();
+    }
+
+    // TEMPORARY: investigation-only ghost-hit search (see DUTAssociation.h). For events with >=2 raw pixels
+    // fired on this DUT (before clustering), fill Delta col/row for every unique pair of pixels in the event.
+    {
+        TDirectory* directory = getROOTDirectory();
+        TDirectory* pair_dir = directory->mkdir("debug_pixel_pair_distance");
+        pair_dir->cd();
+
+        const int pair_nbins = 101;
+        const double pair_range = 50.5; // +-50 pixels, centred so integer differences fall in bin centres
+
+        std::string pair_title = m_detector->getName() + " pixel pair #Deltacol vs #Deltarow (raw pixels, "
+                                  "clusters>=2 pixels/event);#Deltacol [px];#Deltarow [px];pairs";
+        hPixelPairDeltaColRow = new TH2D(
+            "hPixelPairDeltaColRow", pair_title.c_str(), pair_nbins, -pair_range, pair_range, pair_nbins, -pair_range, pair_range);
+
+        pair_title = m_detector->getName() + " pixel pair #Deltacol (raw pixels);#Deltacol [px];pairs";
+        hPixelPairDeltaCol = new TH1D("hPixelPairDeltaCol", pair_title.c_str(), pair_nbins, -pair_range, pair_range);
+
+        pair_title = m_detector->getName() + " pixel pair #Deltarow (raw pixels);#Deltarow [px];pairs";
+        hPixelPairDeltaRow = new TH1D("hPixelPairDeltaRow", pair_title.c_str(), pair_nbins, -pair_range, pair_range);
+
+        // TEMPORARY: residual-based delta col/row, for track-cluster candidates where both |dbg_dx| and |dbg_dy|
+        // (see debug_satellite_structure block below) exceed 0.08mm. Same binning as the pixel-pair histograms
+        // above so the two views can be compared directly.
+        pair_title =
+            m_detector->getName() + " residual #Deltacol, |dx|>0.08mm & |dy|>0.08mm;#Deltacol [px];pairs";
+        hResidualDeltaCol = new TH1D("hResidualDeltaCol", pair_title.c_str(), pair_nbins, -pair_range, pair_range);
+
+        pair_title =
+            m_detector->getName() + " residual #Deltarow, |dx|>0.08mm & |dy|>0.08mm;#Deltarow [px];pairs";
+        hResidualDeltaRow = new TH1D("hResidualDeltaRow", pair_title.c_str(), pair_nbins, -pair_range, pair_range);
+
+        directory->cd();
+    }
 
     // Add additional histograms for polar detectors
     if(m_detector->is<PolarDetector>()) {
@@ -154,12 +321,30 @@ StatusCode DUTAssociation::run(const std::shared_ptr<Clipboard>& clipboard) {
     // Get the DUT clusters from the clipboard
     auto clusters = clipboard->getData<Cluster>(m_detector->getName());
 
+    // TEMPORARY: investigation-only ghost-hit search (see DUTAssociation.h). Uses the raw, pre-clustering
+    // Pixel objects for this DUT -- independent of tracks, clusters and all cuts above.
+    auto pixels = clipboard->getData<Pixel>(m_detector->getName());
+    if(pixels.size() >= 2) {
+        for(size_t i = 0; i < pixels.size(); i++) {
+            for(size_t j = i + 1; j < pixels.size(); j++) {
+                double deltaCol = pixels[i]->column() - pixels[j]->column();
+                double deltaRow = pixels[i]->row() - pixels[j]->row();
+                hPixelPairDeltaColRow->Fill(deltaCol, deltaRow);
+                hPixelPairDeltaCol->Fill(deltaCol);
+                hPixelPairDeltaRow->Fill(deltaRow);
+            }
+        }
+    }
+
     // Loop over all tracks
     for(auto& track : tracks) {
         total_tracks_++;
         LOG(TRACE) << "Processing track with model " << track->getType() << ", chi2 of " << track->getChi2();
         int assoc_cls_per_track = 0;
         auto min_distance = std::numeric_limits<double>::max();
+        bool has_closest_cluster = false;
+        double closest_dx = 0.0;
+        double closest_dy = 0.0;
 
         if(clusters.empty()) {
             hNoAssocCls->Fill(0);
@@ -216,6 +401,94 @@ StatusCode DUTAssociation::run(const std::shared_ptr<Clipboard>& clipboard) {
             hDistX->Fill(static_cast<double>(Units::convert(xdistance_centre - xdistance_nearest, "um")));
             hDistY->Fill(static_cast<double>(Units::convert(ydistance_centre - ydistance_nearest, "um")));
             hDist2D->Fill(interceptLocal.X() - cluster->local().x(), interceptLocal.y() - cluster->local().y());
+            hDist2D_fine->Fill(interceptLocal.X() - cluster->local().x(), interceptLocal.y() - cluster->local().y());
+            if(clusters.size() >= 2) {
+                hDist2D_fine_multiCluster->Fill(interceptLocal.X() - cluster->local().x(),
+                                                interceptLocal.y() - cluster->local().y());
+            } else {
+                hDist2D_fine_singleCluster->Fill(interceptLocal.X() - cluster->local().x(),
+                                                 interceptLocal.y() - cluster->local().y());
+            }
+
+            // TEMPORARY: fill investigation-only histograms per satellite-structure region
+            {
+                double dbg_dx = interceptLocal.X() - cluster->local().x();
+                double dbg_dy = interceptLocal.y() - cluster->local().y();
+                auto within = [](double v, double lo, double hi) { return v >= lo && v <= hi; };
+                std::optional<DebugRegion> region;
+                if(within(dbg_dx, -0.03, 0.03) && within(dbg_dy, -0.03, 0.03)) {
+                    region = DebugRegion::CENTRAL;
+                } else if(within(dbg_dx, -0.03, 0.03) && within(dbg_dy, -0.32, -0.26)) {
+                    region = DebugRegion::DY_NEG300;
+                } else if(within(dbg_dx, 0.045, 0.085) && within(dbg_dy, -0.03, 0.03)) {
+                    region = DebugRegion::DX_POS65;
+                } else if(within(dbg_dx, -0.12, -0.09) && within(dbg_dy, -0.03, 0.03)) {
+                    region = DebugRegion::DX_NEG105;
+                } else if(within(dbg_dx, 0.100, 0.116) && within(dbg_dy, -0.03, 0.03)) {
+                    region = DebugRegion::DX_POS113;
+                } else if(within(dbg_dx, 0.25, 0.31) && within(dbg_dy, -0.03, 0.03)) {
+                    region = DebugRegion::DX_POS280;
+                } else if(within(dbg_dx, -0.31, -0.25) && within(dbg_dy, -0.03, 0.03)) {
+                    region = DebugRegion::DX_NEG280;
+                }
+                if(region.has_value()) {
+                    auto idx = static_cast<size_t>(region.value());
+                    hDebugClusterSize_byRegion.at(idx)->Fill(static_cast<double>(cluster->size()));
+                    hDebugHitMap_byRegion.at(idx)->Fill(cluster->column(), cluster->row());
+                    hDebugTiming_byRegion.at(idx)->Fill(track->timestamp() - cluster->timestamp());
+                    const Pixel* seed = cluster->getSeedPixel();
+                    if(seed != nullptr) {
+                        double fine_time = cluster->timestamp() - static_cast<double>(seed->raw()) * 25.0;
+                        hDebugFineTime_byRegion.at(idx)->Fill(fine_time);
+                    }
+
+                    // TEMPORARY: hit maps of the OTHER detectors' clusters on this same track, for the same
+                    // region (see DUTAssociation.h). track->getClusters() covers every detector the track has
+                    // a cluster on -- unlike get_detectors(), which for a per-detector module like this one
+                    // only ever returns this DUT. Histograms are booked lazily, the first time each other
+                    // detector name is encountered.
+                    for(auto* other_cluster : track->getClusters()) {
+                        std::string other_name = other_cluster->getDetectorID();
+                        if(other_name == m_detector->getName()) {
+                            continue;
+                        }
+                        auto hist_it = hDebugHitMap_byRegion_otherDet.find(other_name);
+                        if(hist_it == hDebugHitMap_byRegion_otherDet.end()) {
+                            TDirectory* previous_dir = gDirectory;
+                            debug_dir_->cd();
+                            std::vector<TH2D*> hists;
+                            auto n_regions = static_cast<size_t>(DebugRegion::N_REGIONS);
+                            hists.reserve(n_regions);
+                            for(size_t i = 0; i < n_regions; i++) {
+                                std::string suffix = kDebugRegionNames[i];
+                                hists.push_back(
+                                    new TH2D(("hDebugHitMap_" + suffix + "_" + other_name).c_str(),
+                                             ("cluster hitmap on " + other_name + " for tracks with " + m_detector->getName() +
+                                              " cluster in region " + suffix + ";col;row")
+                                                 .c_str(),
+                                             m_detector->nPixels().X(),
+                                             -0.5,
+                                             m_detector->nPixels().X() - 0.5,
+                                             m_detector->nPixels().Y(),
+                                             -0.5,
+                                             m_detector->nPixels().Y() - 0.5));
+                            }
+                            hist_it = hDebugHitMap_byRegion_otherDet.emplace(other_name, std::move(hists)).first;
+                            if(previous_dir != nullptr) {
+                                previous_dir->cd();
+                            }
+                        }
+                        hist_it->second.at(idx)->Fill(other_cluster->column(), other_cluster->row());
+                    }
+                }
+
+                // TEMPORARY: residual-based delta col/row (see debug_pixel_pair_distance directory), filled only
+                // for candidates where both |dbg_dx| and |dbg_dy| exceed 0.08mm.
+                if(std::abs(dbg_dx) > 0.08 && std::abs(dbg_dy) > 0.08) {
+                    hResidualDeltaCol->Fill(dbg_dx / m_detector->getPitch().X());
+                    hResidualDeltaRow->Fill(dbg_dy / m_detector->getPitch().Y());
+                }
+            }
             if(cluster->columnWidth() == 1) {
                 hDistX_1px->Fill(static_cast<double>(Units::convert(xdistance_centre - xdistance_nearest, "um")));
             }
@@ -239,6 +512,11 @@ StatusCode DUTAssociation::run(const std::shared_ptr<Clipboard>& clipboard) {
             auto xdistance = (use_cluster_centre_ ? xdistance_centre : xdistance_nearest);
             auto ydistance = (use_cluster_centre_ ? ydistance_centre : ydistance_nearest);
             auto distance = sqrt(xdistance * xdistance + ydistance * ydistance);
+
+            // Signed local distances: needed for the bit-noise windows below, since those are direction-dependent
+            // (unlike xdistance/ydistance above, which are magnitudes and therefore blind to the sign of the offset).
+            double dx_signed = interceptLocal.X() - cluster->local().x();
+            double dy_signed = interceptLocal.y() - cluster->local().y();
 
             // Evaluate distances based on requested type of cut (elliptic or rectangular)
             double norm;
@@ -269,14 +547,45 @@ StatusCode DUTAssociation::run(const std::shared_ptr<Clipboard>& clipboard) {
                            << "," << Units::display(std::abs(ydistance), {"um", "mm"}) << ")"
                            << " with local track intersection at " << Units::display(interceptLocal, {"um", "mm"});
                 hCutHisto->Fill(1);
-                num_cluster++;
-                continue;
+
+                // if bit-noisy associated mode is enabled, check cluster against the re-centred windows in the
+                // bit noise matrix. Each row is a signed (dx, dy) offset, so the check must use the signed
+                // dx_signed/dy_signed rather than the xdistance/ydistance magnitudes used for the main cut above.
+                // A match here is treated exactly like a normal spatial-cut pass: it still has to clear the
+                // time/charge cuts below, and can become the track's closest cluster and count towards efficiency.
+                bool bitnoise_matched = false;
+                for(auto& bit_central : bitnoise_matrix_) {
+                    double bit_dx = dx_signed - bit_central[0];
+                    double bit_dy = dy_signed - bit_central[1];
+                    double bit_norm;
+                    if(elliptic_cut_) {
+                        bit_norm = (bit_dx * bit_dx) / (spatial_cut_.x() * spatial_cut_.x()) +
+                                   (bit_dy * bit_dy) / (spatial_cut_.y() * spatial_cut_.y());
+                    } else {
+                        bit_norm = std::max((bit_dx * bit_dx) / (spatial_cut_.x() * spatial_cut_.x()),
+                                            (bit_dy * bit_dy) / (spatial_cut_.y() * spatial_cut_.y()));
+                    }
+                    if(bit_norm <= 1) {
+                        LOG(DEBUG) << "Bit-noisy associated mode: accepting DUT cluster with distance (" << Units::display(dx_signed, {"um", "mm"}) << ","
+                                   << Units::display(dy_signed, {"um", "mm"}) << ")"
+                                   << " with local track intersection at " << Units::display(interceptLocal, {"um", "mm"}) << " due to bit-noisy associated mode with bit-noisy window centred at (" << Units::display(bit_central[0], {"um", "mm"}) << ","
+                                   << Units::display(bit_central[1], {"um", "mm"}) << ")";
+                        bitnoise_matched = true;
+                        break;
+                    }
+                }
+
+                if(!bitnoise_matched) {
+                    num_cluster++;
+                    continue;
+                }
             }
 
-            // Check if the cluster is close in time
-            if(std::abs(cluster->timestamp() - track->timestamp()) > time_cut_) {
-                LOG(DEBUG) << "Discarding DUT cluster with time difference "
-                           << Units::display(std::abs(cluster->timestamp() - track->timestamp()), {"ms", "s"});
+            // Check if the cluster is close in time: |(t_track - t_cluster) - time_cut_mean| <= time_cut
+            if(std::abs((track->timestamp() - cluster->timestamp()) - time_cut_mean_) > time_cut_) {
+                LOG(DEBUG) << "Discarding DUT cluster with time difference t_track - t_cluster = "
+                           << Units::display(track->timestamp() - cluster->timestamp(), {"ms", "ns"})
+                           << " (window centre " << Units::display(time_cut_mean_, {"ms", "ns"}) << ")";
                 hCutHisto->Fill(2);
                 num_cluster++;
                 continue;
@@ -297,6 +606,12 @@ StatusCode DUTAssociation::run(const std::shared_ptr<Clipboard>& clipboard) {
             assoc_cluster_counter++;
             num_cluster++;
 
+            // Fill hit maps for the associated cluster and its constituent pixels
+            hClusterHitMap->Fill(cluster->column(), cluster->row());
+            for(auto& pixel : cluster->pixels()) {
+                hPixelHitMap->Fill(pixel->column(), pixel->row());
+            }
+
             // Fill distance to assoc. cluster for polar detectors
             if(m_detector->is<PolarDetector>()) {
                 hAssocDistPhi->Fill(static_cast<double>(Units::convert(xdistance, "urad")));
@@ -307,7 +622,13 @@ StatusCode DUTAssociation::run(const std::shared_ptr<Clipboard>& clipboard) {
             if(distance < min_distance) {
                 min_distance = distance;
                 track->setClosestCluster(cluster.get());
+                closest_dx = interceptLocal.X() - cluster->local().x();
+                closest_dy = interceptLocal.y() - cluster->local().y();
+                has_closest_cluster = true;
             }
+        }
+        if(has_closest_cluster) {
+            hDist2D_closest->Fill(closest_dx, closest_dy);
         }
         hNoAssocCls->Fill(assoc_cls_per_track);
         if(assoc_cls_per_track > 0) {
@@ -325,5 +646,10 @@ void DUTAssociation::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
                 << " tracks.";
     LOG(INFO) << "Number of tracks with at least one associated cluster: " << track_w_assoc_cls
               << " vs total number of tracks: " << total_tracks_;
+    LOG(STATUS) << "DEBUG: hDebugHitMap_byRegion_otherDet has " << hDebugHitMap_byRegion_otherDet.size()
+                << " distinct other-detector keys:";
+    for(auto& kv : hDebugHitMap_byRegion_otherDet) {
+        LOG(STATUS) << "DEBUG:   \"" << kv.first << "\"";
+    }
     return;
 }

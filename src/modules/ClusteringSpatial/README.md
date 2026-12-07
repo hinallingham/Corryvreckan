@@ -35,6 +35,7 @@ For each detector the following plots are produced:
 * Cluster times
 * Cluster multiplicity
 * Cluster uncertainty
+* Cluster size distribution per cluster multiplicity: stored in the `clusterSizePerMultiplicity` subdirectory, one histogram `clusterSize_mult<N>` per observed multiplicity `N`, created on demand
 
 ### Usage
 ```toml

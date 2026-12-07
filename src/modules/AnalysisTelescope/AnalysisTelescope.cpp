@@ -38,10 +38,22 @@ void AnalysisTelescope::initialize() {
         local_directory->cd();
 
         if(detector->isDUT()) {
-            std::string title = detector->getName() + " Telescope resolution X;x_{track}-x_{MC} [mm];events";
+            std::string title = detector->getName() + " TelescopE resolution X;x_{track}-x_{MC} [mm];events";
             telescopeResolutionX[detector->getName()] = new TH1F("telescopeResolutionX", title.c_str(), 600, -0.2, 0.2);
-            title = detector->getName() + " Telescope resolution Y;y_{track}-y_{MC} [mm];events";
+            title = detector->getName() + " TelescopE resolution Y;y_{track}-y_{MC} [mm];events";
             telescopeResolutionY[detector->getName()] = new TH1F("telescopeResolutionY", title.c_str(), 600, -0.2, 0.2);
+
+            // Add hist. for if Cluster Size = 1 event
+            std::string title_clustersize1 = detector->getName() + " Instinct resolution X;x_{track}-x_{MC} [mm];events";
+            instinctResolutionX[detector->getName()] = new TH1F("instinctResolutionX", title_clustersize1.c_str(), 600, -0.2, 0.2);
+            title_clustersize1 = detector->getName() + " Instinct resolution Y;y_{track}-y_{MC} [mm];events";
+            instinctResolutionY[detector->getName()] = new TH1F("instinctResolutionY", title_clustersize1.c_str(), 600, -0.2, 0.2);
+
+            std::string title_obs = detector->getName() + " Observed resolution X;x_{track}-x_{MC} [mm];events";
+            observedResidualX[detector->getName()] = new TH1F("Observed ResolutionX", title_obs.c_str(), 600, -0.2, 0.2);
+            title_obs = detector->getName() + " Observed resolution Y;y_{track}-y_{MC} [mm];events";
+            observedResidualY[detector->getName()] = new TH1F("Observed ResolutionY", title_obs.c_str(), 600, -0.2, 0.2);
+            
         } else {
             std::string title = detector->getName() + " Biased residual X (local);x_{track}-x_{cluster} [mm];events";
             telescopeResidualsLocalX[detector->getName()] = new TH1F("residualX_local", title.c_str(), 400, -0.2, 0.2);
@@ -129,6 +141,19 @@ StatusCode AnalysisTelescope::run(const std::shared_ptr<Clipboard>& clipboard) {
 
     LOG(DEBUG) << "Picked up " << tracks.size() << "tracks from the clipboard evnt";
     for(auto& track : tracks) {
+
+        auto trackClusters = track->getClusters();
+        for(const auto& cluster : trackClusters) {
+            auto det = this->get_detector(cluster->detectorID());
+            
+            if(det->isDUT()) {
+                LOG(STATUS) << "!!! WARNING: DUT cluster (" << det->getName() 
+                            << ") IS included in the track fit !!!";
+            } else {
+                LOG(DEBUG) << "Telescope cluster from: " << det->getName();
+            }
+        }
+
         // Cut on the chi2/ndof
         if(track->getChi2ndof() > chi2ndofCut) {
             continue;
@@ -201,6 +226,35 @@ StatusCode AnalysisTelescope::run(const std::shared_ptr<Clipboard>& clipboard) {
 
             telescopeResolutionX[detector->getName()]->Fill(interceptLocal.X() - particlePosition.X());
             telescopeResolutionY[detector->getName()]->Fill(interceptLocal.Y() - particlePosition.Y());
+
+            // Add code ----------------
+
+            auto clusters = clipboard->getData<Cluster>(detector->getName());
+
+            for (const auto& cluster : clusters) {
+                
+                double dx = cluster->local().x() - interceptLocal.X();
+                double dy = cluster->local().y() - interceptLocal.Y();
+                double distance = std::sqrt(dx*dx + dy*dy);
+
+                //observedResidualX[detector->getName()]->Fill(dx);
+                //observedResidualY[detector->getName()]->Fill(dy);
+
+                LOG(INFO) << "Cluster on track from detector: " << cluster->detectorID();
+               // this is 0.5 = 500 um
+               if (distance < 0.1){
+                    observedResidualX[detector->getName()]->Fill(dx);
+                    observedResidualY[detector->getName()]->Fill(dy);
+               }
+                if (distance < 0.1 && cluster->size() == 1) {
+                    LOG(INFO) << "Found size 1 cluster at distance " << distance << " mm. Filling!";
+                    instinctResolutionX[detector->getName()]->Fill(cluster->local().x() - particlePosition.X());
+                    instinctResolutionY[detector->getName()]->Fill(cluster->local().y() - particlePosition.Y());
+                    //observedResidualX[detector->getName()]->Fill(dx);
+                    //observedResidualY[detector->getName()]->Fill(dy);
+                    break; 
+                }
+            }
         }
     }
 

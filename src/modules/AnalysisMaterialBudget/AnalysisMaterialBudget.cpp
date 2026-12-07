@@ -23,6 +23,7 @@ AnalysisMaterialBudget::AnalysisMaterialBudget(Configuration& config, std::vecto
     config_.setDefault<double>("quantile", 0.9);
     config_.setDefault<int>("min_cell_content", 20);
     config_.setDefault<bool>("update", false);
+    config_.setDefault<bool>("output_kink_tree", false);
 
     cell_size_ = config_.get<ROOT::Math::XYVector>("cell_size");
     image_size_ = config_.get<ROOT::Math::XYVector>("image_size");
@@ -32,6 +33,7 @@ AnalysisMaterialBudget::AnalysisMaterialBudget(Configuration& config, std::vecto
     quantile_cut_ = (1.0 - quantiles) / 2.0;
     min_cell_content_ = config_.get<int>("min_cell_content");
     update_ = config_.get<bool>("update");
+    output_kink_tree_ = config_.get<bool>("output_kink_tree");
 }
 
 void AnalysisMaterialBudget::initialize() {
@@ -120,6 +122,16 @@ void AnalysisMaterialBudget::initialize() {
     entriesPerCell->SetBinContent(0, n_cells_x * n_cells_y);
 
     m_eventNumber = 0;
+
+    if(output_kink_tree_) {
+        // every multiplet, before the image_size / angle cuts: x, y at the scatterer [mm], kink [mrad]
+        kink_tree_ = new TTree("kinks", "Multiplets: position at the scatterer [mm] and kink [mrad]");
+        kink_tree_->Branch("event", &tree_event_, "event/I");
+        kink_tree_->Branch("x", &tree_x_, "x/F");
+        kink_tree_->Branch("y", &tree_y_, "y/F");
+        kink_tree_->Branch("kink_x", &tree_kink_x_, "kink_x/F");
+        kink_tree_->Branch("kink_y", &tree_kink_y_, "kink_y/F");
+    }
 }
 
 double AnalysisMaterialBudget::get_aad(int cell_x, int cell_y) {
@@ -157,6 +169,14 @@ StatusCode AnalysisMaterialBudget::run(const std::shared_ptr<Clipboard>& clipboa
 
         double pos_x = static_cast<double>(Units::convert(multiplet->getPositionAtScatterer().x(), "mm"));
         double pos_y = static_cast<double>(Units::convert(multiplet->getPositionAtScatterer().y(), "mm"));
+        if(kink_tree_ != nullptr) {
+            tree_event_ = m_eventNumber;
+            tree_x_ = static_cast<float>(pos_x);
+            tree_y_ = static_cast<float>(pos_y);
+            tree_kink_x_ = static_cast<float>(Units::convert(multiplet->getKinkAtScatterer().x(), "mrad"));
+            tree_kink_y_ = static_cast<float>(Units::convert(multiplet->getKinkAtScatterer().y(), "mrad"));
+            kink_tree_->Fill();
+        }
         if(fabs(pos_x) > image_size_.x() / 2. || fabs(pos_y) > image_size_.y() / 2.) {
             continue;
         }

@@ -26,6 +26,7 @@ Further information on this technique can be found in [@material_budget_imaging]
 * `quantile`: Fraction of entries per distribution for which the width is evaluated in material budget images. Defaults to `0.9`.
 * `min_cell_content`: Minimum number of registered kink angles per image cell required for the cell evaluation in the material budget image. Defaults to `20`.
 * `update`: Determines whether the material budget image is updated during run time. Otherwise this process is done only once during the finalisation. Defaults to `false`.
+* `output_kink_tree`: If `true`, every multiplet is also written to a TTree `kinks` in the histogram file (branches `event`, `x`, `y` = position at the scatterer in mm, `kink_x`, `kink_y` in mrad), before the `image_size` and `angle_cut` cuts. Allows combining several runs offline, e.g. a sample imaged at several positions. Defaults to `false`.
 
 ### Plots produced
 

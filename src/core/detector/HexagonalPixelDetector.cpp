@@ -147,8 +147,10 @@ bool HexagonalPixelDetector::isWithinROI(const Track* track) const {
     // Check that track is within region of interest using winding number algorithm
     auto localIntercept = this->getLocalIntercept(track);
     auto coordinates = std::make_pair(this->getColumn(localIntercept), this->getRow(localIntercept));
-    if(winding_number(coordinates, m_roi) != 0) {
-        return true;
+    for(const auto& polygon : m_roi) {
+        if(winding_number(coordinates, polygon) != 0) {
+            return true;
+        }
     }
 
     // Outside ROI:
@@ -165,7 +167,14 @@ bool HexagonalPixelDetector::isWithinROI(Cluster* cluster) const {
 
     // Loop over all pixels of the cluster
     for(auto& pixel : cluster->pixels()) {
-        if(winding_number(pixel->coordinates(), m_roi) == 0) {
+        bool in_any = false;
+        for(const auto& polygon : m_roi) {
+            if(winding_number(pixel->coordinates(), polygon) != 0) {
+                in_any = true;
+                break;
+            }
+        }
+        if(!in_any) {
             return false;
         }
     }
@@ -177,7 +186,12 @@ bool HexagonalPixelDetector::isWithinROI(const int col, const int row) const {
         return true;
     }
 
-    return (winding_number(std::make_pair(col, row), m_roi) != 0);
+    for(const auto& polygon : m_roi) {
+        if(winding_number(std::make_pair(col, row), polygon) != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 XYVector HexagonalPixelDetector::getSize() const {

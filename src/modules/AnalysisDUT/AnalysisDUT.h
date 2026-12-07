@@ -16,8 +16,17 @@
 #include <TDirectory.h>
 #include <TH1F.h>
 #include <TH2F.h>
+#include <TH3F.h>
 #include <TProfile.h>
+#include <TF1.h>
+#include <TFitResult.h>
+#include <TH1D.h>
+#include <TH2D.h>
 #include <TProfile2D.h>
+#include <TTree.h>
+#include <algorithm>
+#include <cmath>
+#include <functional>
 
 #include <iostream>
 
@@ -42,6 +51,17 @@ namespace corryvreckan {
         virtual void fillClusterHistograms(const std::shared_ptr<Cluster>& cluster);
         virtual bool acceptTrackDUT(const std::shared_ptr<Track>& track);
 
+        /**
+         * @brief Exploit the square pixel's 8-fold (D4) symmetry to boost the statistics of
+         * clusterSizeDistvsxmym: every in-pixel bin's cluster-size distribution is summed with
+         * those of its symmetry-equivalent bins (up to 8, or 4 for bins on a diagonal or on the
+         * line connecting two opposite edge midpoints) and the result written into one TH1F per
+         * bin (clusterSizeDistFolded/clusterSizeDist_ix<I>_iy<J>). Skipped (with a warning) if the
+         * pixel pitch is not square, since the diagonal reflections are only physically meaningful
+         * for square pixels.
+         */
+        void foldClusterSizeDistBySymmetry();
+
     public:
         enum ETrackSelection {
             kAllTrack,
@@ -58,11 +78,14 @@ namespace corryvreckan {
     private:
         std::shared_ptr<Detector> m_detector;
 
+        bool disable_chi2_cut_;
+
         // Histograms
         TH1F *trackCorrelationX_beforeCuts, *trackCorrelationY_beforeCuts, *trackCorrelationTime_beforeCuts;
         TH1F *trackCorrelationX_afterCuts, *trackCorrelationY_afterCuts, *trackCorrelationTime_afterCuts;
 
         TH2F *hClusterMapAssoc, *hHitMapAssoc;
+        TH2F *hClusterMapAssoc_residualCut, *hHitMapAssoc_residualCut;
         TProfile2D *hClusterSizeMapAssoc, *hClusterChargeMapAssoc;
         TProfile *hClusterSizeVsColAssoc, *hClusterSizeVsRowAssoc;
         TProfile *hClusterWidthColVsRowAssoc, *hClusterWidthRowVsRowAssoc;
@@ -104,6 +127,9 @@ namespace corryvreckan {
         TProfile2D *qvsxmym_1px, *qvsxmym_2px, *qvsxmym_3px, *qvsxmym_4px;
         TProfile2D* npxvsxmym;
         TH2F *npx1vsxmym, *npx2vsxmym, *npx3vsxmym, *npx4vsxmym;
+        // Full cluster-size distribution per in-pixel bin (X: in-pixel x, Y: in-pixel y, Z: cluster size),
+        // independent resolution from the other in-pixel maps above, set via inpixel_clustersize_bins.
+        TH3F* clusterSizeDistvsxmym;
 
         TH1F* hTrackZPosDUT;
         TH1F* residualsTime;
@@ -134,6 +160,7 @@ namespace corryvreckan {
 
         // Member variables
         ROOT::Math::XYPoint inpixelBinSize_;
+        int inpixel_clustersize_bins_;
         double time_cut_frameedge_;
         double spatial_cut_sensoredge_;
         bool ignore_neighbors_masked_;
@@ -147,9 +174,34 @@ namespace corryvreckan {
         double raw_histo_range_;
         bool correlations_;
         int num_tracks_;
+        int n_residual_bins_;
+
+        std::optional<std::pair<double, double>> residual_x_range_;
+        std::optional<std::pair<double, double>> residual_y_range_;
+        bool residual_cut_enabled_;
 
         void createGlobalResidualPlots();
         void createLocalResidualPlots();
+
+        // Box (x) Gauss fit of the DUT residuals (step function of width w convolved with a Gaussian of sigma s), as in
+        // the MALTA telescope paper: DUT position = centre of the earliest ("fastest") pixel of the cluster (all
+        // cluster sizes), and, for comparison, the cluster centre of size-1 clusters. Entries are kept per associated
+        // track and histogrammed / fitted in finalize, before and after subtracting the mean residual per chip region.
+        struct BoxFitEntry {
+            float rx_fast, ry_fast;   // track - centre of the earliest pixel [um] (global)
+            float rx_centre, ry_centre; // track - cluster centre [um] (global)
+            int col, row;             // earliest pixel (chip region)
+            int size;                 // cluster size
+            bool tie;                 // another pixel of the cluster has the same (earliest) timestamp
+        };
+        std::vector<BoxFitEntry> boxfit_entries_;
+        bool boxfit_;
+        double boxfit_width_;         // [um], <= 0: free
+        std::vector<int> boxfit_regions_;
+        double boxfit_mean_window_;   // [um]
+        int boxfit_min_region_entries_;
+        double boxfit_range_min_, boxfit_range_max_, boxfit_nsigma_; // [um], [um], [-]
+        void boxFitFinalize();
     };
 } // namespace corryvreckan
 

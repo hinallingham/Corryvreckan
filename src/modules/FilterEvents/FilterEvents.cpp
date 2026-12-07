@@ -11,6 +11,10 @@
 
 #include "FilterEvents.h"
 
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+
 using namespace corryvreckan;
 
 FilterEvents::FilterEvents(Configuration& config, std::vector<std::shared_ptr<Detector>> detectors)
@@ -40,6 +44,15 @@ void FilterEvents::initialize() {
     min_clusters_per_reference_ = config_.getOptional<long unsigned>("min_clusters_per_plane");
     max_clusters_per_reference_ = config_.getOptional<long unsigned>("max_clusters_per_plane");
     min_cluster_size_ = config_.getOptional<long unsigned>("min_cluster_size");
+    max_cluster_size_ = config_.getOptional<long unsigned>("max_cluster_size");
+    coincidence_cluster_threshold_ = config_.getOptional<long unsigned>("coincidence_cluster_threshold");
+    min_coincident_planes_ = config_.getOptional<long unsigned>("min_coincident_planes");
+    if(coincidence_cluster_threshold_.has_value() != min_coincident_planes_.has_value()) {
+        throw InvalidValueError(config_,
+                                coincidence_cluster_threshold_.has_value() ? "coincidence_cluster_threshold"
+                                                                            : "min_coincident_planes",
+                                "coincidence_cluster_threshold and min_coincident_planes must be set together");
+    }
     only_tracks_on_dut_ = config_.get<bool>("only_tracks_on_dut");
     min_event_duration_ = config_.getOptional<double>("min_event_duration");
     max_event_duration_ = config_.getOptional<double>("max_event_duration");
@@ -51,10 +64,19 @@ void FilterEvents::initialize() {
         only_tracks_on_dut_ = false;
     }
 
+    if(min_coincident_planes_.has_value() && min_coincident_planes_.value() > get_regular_detectors(false).size()) {
+        throw InvalidValueError(config_,
+                                "min_coincident_planes",
+                                "min_coincident_planes exceeds the number of non-DUT planes available; this cut could "
+                                "never trigger");
+    }
+
+    load_topup_windows();
+
     auto tag_filters = config_.getMap<std::string, std::string>("filter_tags", std::map<std::string, std::string>{});
     load_tag_filters(tag_filters);
 
-    hFilter_ = new TH1F("FilteredEvents", "Events filtered;events", 10, 0.5, 10.5);
+    hFilter_ = new TH1F("FilteredEvents", "Events filtered;events", 13, 0.5, 13.5);
     hFilter_->GetXaxis()->SetBinLabel(1, "Events");
     hFilter_->GetXaxis()->SetBinLabel(2, "Excluded trigger");
     std::string label = (only_tracks_on_dut_ ? "Too few tracks on dut " : "Too few tracks");
@@ -66,26 +88,32 @@ void FilterEvents::initialize() {
     hFilter_->GetXaxis()->SetBinLabel(7, "Rejected by tag filter");
     hFilter_->GetXaxis()->SetBinLabel(8, "Event too short");
     hFilter_->GetXaxis()->SetBinLabel(9, "Event too long");
-    hFilter_->GetXaxis()->SetBinLabel(10, "Events passed ");
+    hFilter_->GetXaxis()->SetBinLabel(10, "Coincident busy planes");
+    hFilter_->GetXaxis()->SetBinLabel(11, "Cluster size above max_cluster_size");
+    hFilter_->GetXaxis()->SetBinLabel(12, "Events passed ");
+    hFilter_->GetXaxis()->SetBinLabel(13, "Top-up veto"); // after "Events passed": existing bin numbers unchanged
 }
 
 StatusCode FilterEvents::run(const std::shared_ptr<Clipboard>& clipboard) {
 
     hFilter_->Fill(1); // number of events
     auto status = filter_trigger_windows(clipboard) ? StatusCode::DeadTime : StatusCode::Success;
+    status = filter_topup(clipboard) ? StatusCode::DeadTime : status;
     status = filter_tracks(clipboard) ? StatusCode::DeadTime : status;
     status = filter_cluster(clipboard) ? StatusCode::DeadTime : status;
+    status = filter_max_cluster_size(clipboard) ? StatusCode::DeadTime : status;
+    status = filter_cluster_coincidence(clipboard) ? StatusCode::DeadTime : status;
     status = filter_tags(clipboard) ? StatusCode::DeadTime : status;
     status = filter_event_duration(clipboard) ? StatusCode::DeadTime : status;
 
     if(status == StatusCode::Success) {
-        hFilter_->Fill(10);
+        hFilter_->Fill(12);
     }
     return status;
 }
 
 void FilterEvents::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
-    LOG(STATUS) << hFilter_->GetBinContent(10) << " out of " << hFilter_->GetBinContent(1) << " events passed.";
+    LOG(STATUS) << hFilter_->GetBinContent(12) << " out of " << hFilter_->GetBinContent(1) << " events passed.";
 }
 
 bool FilterEvents::filter_trigger_windows(const std::shared_ptr<Clipboard>& clipboard) {
@@ -97,6 +125,80 @@ bool FilterEvents::filter_trigger_windows(const std::shared_ptr<Clipboard>& clip
                 LOG(TRACE) << "Excluding event within trigger window";
                 return true;
             }
+        }
+    }
+    return false;
+}
+
+void FilterEvents::load_topup_windows() {
+    if(!config_.has("topup_csv")) {
+        return;
+    }
+    if(!config_.has("topup_min_hits")) {
+        throw MissingKeyError("topup_min_hits", config_.getName());
+    }
+    const auto path = config_.getPath("topup_csv", true);
+    const auto min_hits = config_.get<long unsigned>("topup_min_hits");
+    const auto before = config_.get<long unsigned>("topup_veto_before", 10);
+    const auto after = config_.get<long unsigned>("topup_veto_after", 10);
+
+    std::ifstream file(path);
+    if(!file.is_open()) {
+        throw InvalidValueError(config_, "topup_csv", "cannot open file");
+    }
+    std::vector<uint64_t> topups;
+    std::string line;
+    std::size_t n_lines = 0;
+    while(std::getline(file, line)) {
+        // first column trigger ID, second column number of hits; lines not starting with a number (header) are skipped
+        std::replace(line.begin(), line.end(), ',', ' ');
+        std::istringstream ss(line);
+        uint64_t trigger_id = 0;
+        uint64_t hits = 0;
+        if(!(ss >> trigger_id >> hits)) {
+            continue;
+        }
+        n_lines++;
+        if(hits >= min_hits) {
+            topups.push_back(trigger_id);
+        }
+    }
+    if(n_lines == 0) {
+        throw InvalidValueError(config_, "topup_csv", "no (trigger ID, hits) line found");
+    }
+    std::sort(topups.begin(), topups.end());
+    for(const auto id : topups) {
+        const uint64_t low = (id > before ? id - before : 0);
+        const uint64_t high = id + after;
+        if(!topup_veto_windows_.empty() && low <= topup_veto_windows_.back()[1] + 1) {
+            topup_veto_windows_.back()[1] = std::max(topup_veto_windows_.back()[1], high);
+        } else {
+            topup_veto_windows_.push_back({low, high});
+        }
+    }
+    uint64_t n_vetoed = 0;
+    for(const auto& w : topup_veto_windows_) {
+        n_vetoed += w[1] - w[0] + 1;
+    }
+    LOG(STATUS) << "Top-up veto: " << topups.size() << " of " << n_lines << " trigger IDs in " << path << " with >= "
+                << min_hits << " hits, vetoing " << before << " before / " << after << " after: "
+                << topup_veto_windows_.size() << " windows, " << n_vetoed << " trigger IDs";
+}
+
+bool FilterEvents::filter_topup(const std::shared_ptr<Clipboard>& clipboard) {
+    if(topup_veto_windows_.empty()) {
+        return false;
+    }
+    for(auto& [trigger_id, trigger_ts] : clipboard->getEvent()->triggerList()) {
+        // first window whose upper bound is >= trigger_id
+        auto it = std::lower_bound(topup_veto_windows_.begin(),
+                                   topup_veto_windows_.end(),
+                                   static_cast<uint64_t>(trigger_id),
+                                   [](const std::array<uint64_t, 2>& w, uint64_t id) { return w[1] < id; });
+        if(it != topup_veto_windows_.end() && (*it)[0] <= trigger_id) {
+            hFilter_->Fill(13);
+            LOG(TRACE) << "Excluding event with trigger " << trigger_id << " close to a top-up";
+            return true;
         }
     }
     return false;
@@ -160,6 +262,50 @@ bool FilterEvents::filter_cluster(const std::shared_ptr<Clipboard>& clipboard) {
     } else {
         return false;
     }
+}
+
+bool FilterEvents::filter_max_cluster_size(const std::shared_ptr<Clipboard>& clipboard) {
+    if(!max_cluster_size_.has_value()) {
+        return false;
+    }
+
+    // Unlike the other cluster filters above (which follow filter_duts_), this cut always includes DUTs:
+    // it selects clean, e.g. single-pixel (max_cluster_size=1), events regardless of which plane happens to
+    // be marked DUT in a given geometry.
+    for(auto& detector : get_regular_detectors(true)) {
+        auto clusters = clipboard->getData<Cluster>(detector->getName());
+        for(const auto& cluster : clusters) {
+            if(cluster->size() > max_cluster_size_.value()) {
+                hFilter_->Fill(11); // cluster size above max_cluster_size
+                LOG(TRACE) << "Cluster size " << cluster->size() << " on " << detector->getName()
+                           << " above max_cluster_size=" << max_cluster_size_.value();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool FilterEvents::filter_cluster_coincidence(const std::shared_ptr<Clipboard>& clipboard) {
+    if(!coincidence_cluster_threshold_.has_value() || !min_coincident_planes_.has_value()) {
+        return false;
+    }
+
+    std::size_t busy_planes = 0;
+    for(auto& detector : get_regular_detectors(false)) {
+        auto clusters = clipboard->getData<Cluster>(detector->getName());
+        if(clusters.size() >= coincidence_cluster_threshold_.value()) {
+            busy_planes++;
+        }
+    }
+
+    if(busy_planes >= min_coincident_planes_.value()) {
+        hFilter_->Fill(10); // coincident busy planes
+        LOG(TRACE) << busy_planes << " planes simultaneously at or above coincidence_cluster_threshold="
+                   << coincidence_cluster_threshold_.value();
+        return true;
+    }
+    return false;
 }
 
 bool FilterEvents::filter_event_duration(const std::shared_ptr<Clipboard>& clipboard) {

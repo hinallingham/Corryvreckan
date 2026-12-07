@@ -11,9 +11,13 @@
 
 #include "AnalysisEfficiency.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "objects/Cluster.hpp"
 #include "objects/Pixel.hpp"
 #include "objects/Track.hpp"
+#include "tools/cuts.h"
 
 using namespace corryvreckan;
 
@@ -56,6 +60,60 @@ AnalysisEfficiency::AnalysisEfficiency(Configuration& config, std::shared_ptr<De
     } else {
         auto edgecut = config_.get<double>("inpixel_cut_edge");
         m_inpixelEdgeCut = ROOT::Math::XYPoint(edgecut, edgecut);
+    }
+
+    if(config_.has("efficiency_roi_col")) {
+        auto arr = config_.getArray<int>("efficiency_roi_col");
+        if(arr.size() != 2 || arr[0] > arr[1])
+            throw InvalidValueError(config_, "efficiency_roi_col", "Must be [col_min, col_max] with col_min <= col_max");
+        m_efficiency_roi_col_ = {arr[0], arr[1]};
+        LOG(INFO) << "Total efficiency ROI: col [" << arr[0] << ", " << arr[1] << "]";
+    }
+    if(config_.has("efficiency_roi_row")) {
+        auto arr = config_.getArray<int>("efficiency_roi_row");
+        if(arr.size() != 2 || arr[0] > arr[1])
+            throw InvalidValueError(config_, "efficiency_roi_row", "Must be [row_min, row_max] with row_min <= row_max");
+        m_efficiency_roi_row_ = {arr[0], arr[1]};
+        LOG(INFO) << "Total efficiency ROI: row [" << arr[0] << ", " << arr[1] << "]";
+    }
+
+    // Accidental association rate (f_acc), shifted-window method:
+    config_.setDefault<bool>("calculate_accidental_rate", false);
+    m_calculate_accidental_rate = config_.get<bool>("calculate_accidental_rate");
+
+    if(m_calculate_accidental_rate) {
+        // Shift directions: list of [dx, dy] vectors, e.g. [[2mm,0mm],[-2mm,0mm],[0mm,2mm],[0mm,-2mm]]. No default:
+        // an unset or accidentally (0,0) shift would silently measure the real association rate instead of f_acc.
+        auto shift_matrix = config_.getMatrix<double>("accidental_shift");
+        if(shift_matrix.empty()) {
+            throw InvalidValueError(config_,
+                                    "accidental_shift",
+                                    "At least one shift vector [dx, dy] is required when calculate_accidental_rate = true");
+        }
+        for(auto& row : shift_matrix) {
+            if(row.size() != 2) {
+                throw InvalidValueError(
+                    config_, "accidental_shift", "Each shift entry must have exactly two components [dx, dy]");
+            }
+            m_accidental_shifts.emplace_back(row[0], row[1]);
+        }
+
+        // Window widths to scan, in units of the detector's spatial resolution (n x sigma):
+        config_.setDefaultArray<double>("accidental_window_n_sigma", {3.0});
+        m_accidental_window_n_sigma = config_.getArray<double>("accidental_window_n_sigma");
+        if(m_accidental_window_n_sigma.empty()) {
+            throw InvalidValueError(config_, "accidental_window_n_sigma", "At least one sigma multiplier is required");
+        }
+
+        // Timing and shape of the window: same parameter names as DUTAssociation, so the same values used for the real
+        // association can be copied verbatim into this module's config section.
+        if(config_.count({"time_cut_rel", "time_cut_abs"}) == 0) {
+            config_.setDefault("time_cut_rel", 3.0);
+        }
+        m_accidental_time_cut = corryvreckan::calculate_cut<double>("time_cut", config_, m_detector);
+        // Centre of the time window (expected t_track - t_cluster), same meaning as in [DUTAssociation]
+        m_accidental_time_mean = config_.get<double>("time_cut_mean", 0.0);
+        m_accidental_elliptic_cut = config_.get<bool>("elliptic_cut", true);
     }
 }
 void AnalysisEfficiency::initialize() {
@@ -167,6 +225,22 @@ void AnalysisEfficiency::initialize() {
                                       150,
                                       -1.5 * m_detector->getPitch().y(),
                                       1.5 * m_detector->getPitch().y());
+
+    // Zoomed-in version around +-0.4mm, mirroring hDist_trackCluster_2D_fine in DUTAssociation. Always created,
+    // independent of the accidental-rate feature (m_calculate_accidental_rate).
+    {
+        const double fine_range = 0.4; // mm
+        const int fine_nbins = 200;
+        hDistanceCluster_track_fine = new TH2D("distanceTrackHit2D_fine",
+                                               "distance between track and hit (zoomed around cut); track_x - dut_x "
+                                               "[mm]; track_y - dut_y [mm] ",
+                                               fine_nbins,
+                                               -fine_range,
+                                               fine_range,
+                                               fine_nbins,
+                                               -fine_range,
+                                               fine_range);
+    }
     eTotalEfficiency = new TEfficiency("eTotalEfficiency", "totalEfficiency;;#epsilon", 1, 0, 1);
     eTotalEfficiency->SetDirectory(this->getROOTDirectory());
 
@@ -197,6 +271,38 @@ void AnalysisEfficiency::initialize() {
     createInPixelRoiPlots();
     createFakeRatePlots();
     createTrackTimePlots();
+    if(m_calculate_accidental_rate) {
+        createAccidentalRatePlots();
+    }
+}
+
+void AnalysisEfficiency::createAccidentalRatePlots() {
+    m_accidental_spatial_res = m_detector->getSpatialResolution();
+
+    auto n_dir = m_accidental_shifts.size();
+    auto n_sigma_max = *std::max_element(m_accidental_window_n_sigma.begin(), m_accidental_window_n_sigma.end());
+
+    m_accidental_total.assign(n_dir, std::vector<long>(m_accidental_window_n_sigma.size(), 0));
+    m_accidental_matched.assign(n_dir, std::vector<long>(m_accidental_window_n_sigma.size(), 0));
+
+    TDirectory* directory = getROOTDirectory();
+    TDirectory* accidental_dir = directory->mkdir("accidental_rate");
+    if(accidental_dir == nullptr) {
+        throw RuntimeError("Cannot create or access accidental rate ROOT directory for module " + this->getUniqueName());
+    }
+    accidental_dir->cd();
+
+    auto range_x = n_sigma_max * m_accidental_spatial_res.x() * 1.2;
+    auto range_y = n_sigma_max * m_accidental_spatial_res.y() * 1.2;
+    for(size_t iDir = 0; iDir < n_dir; iDir++) {
+        std::string name = "hAccidentalClusterDistance_dir" + std::to_string(iDir);
+        std::string title = m_detector->getName() + Form(": cluster distance to shifted intercept (shift %.3f,%.3f mm);"
+                                                          "x_{cluster} - x_{shifted} [mm];y_{cluster} - y_{shifted} [mm]",
+                                                          m_accidental_shifts.at(iDir).x(),
+                                                          m_accidental_shifts.at(iDir).y());
+        hAccidentalClusterDistance.push_back(
+            new TH2D(name.c_str(), title.c_str(), 100, -range_x, range_x, 100, -range_y, range_y));
+    }
 }
 
 void AnalysisEfficiency::createInPixelRoiPlots() {
@@ -227,6 +333,28 @@ void AnalysisEfficiency::createInPixelRoiPlots() {
     eTotalEfficiency_inPixelROI = new TEfficiency(
         "eTotalEfficiency_inPixelROI", "eTotalEfficiency_inPixelROI;;#epsilon (within in-pixel ROI)", 1, 0, 1);
     eTotalEfficiency_inPixelROI->SetDirectory(this->getROOTDirectory()->GetDirectory("inpixelROI"));
+
+    title = m_detector->getName() +
+            " Pixel efficiency map (efficiency ROI);in-pixel x_{track} [#mum];in-pixel y_{track} #mum;#epsilon";
+    hPixelEfficiencyMap_effROI_trackPos_TProfile = new TProfile2D("pixelEfficiencyMap_effROI_trackPos_TProfile",
+                                                                  title.c_str(),
+                                                                  nbins_x,
+                                                                  -pitch_x / 2.,
+                                                                  pitch_x / 2.,
+                                                                  nbins_y,
+                                                                  -pitch_y / 2.,
+                                                                  pitch_y / 2.,
+                                                                  0,
+                                                                  1);
+    hPixelEfficiencyMap_effROI_trackPos = new TEfficiency("pixelEfficiencyMap_effROI_trackPos",
+                                                          title.c_str(),
+                                                          nbins_x,
+                                                          -pitch_x / 2.,
+                                                          pitch_x / 2.,
+                                                          nbins_y,
+                                                          -pitch_y / 2.,
+                                                          pitch_y / 2.);
+    hPixelEfficiencyMap_effROI_trackPos->SetDirectory(this->getROOTDirectory()->GetDirectory("inpixelROI"));
 }
 
 void AnalysisEfficiency::createTrackTimePlots() {
@@ -364,10 +492,18 @@ StatusCode AnalysisEfficiency::run(const std::shared_ptr<Clipboard>& clipboard) 
     // Get the telescope tracks from the clipboard
     auto tracks = clipboard->getData<Track>();
 
+    // Get the DUT clusters from the clipboard (used both for the accidental rate check below and the fake rate analysis)
+    auto clusters = clipboard->getData<Cluster>(m_detector->getName());
+
     auto pitch_x = m_detector->getPitch().X();
     auto pitch_y = m_detector->getPitch().Y();
     // Get the event:
     auto event = clipboard->getEvent();
+
+    const double accidental_n_sigma_max =
+        m_calculate_accidental_rate
+            ? *std::max_element(m_accidental_window_n_sigma.begin(), m_accidental_window_n_sigma.end())
+            : 0.0;
 
     // Loop over all tracks
     for(auto& track : tracks) {
@@ -386,6 +522,16 @@ StatusCode AnalysisEfficiency::run(const std::shared_ptr<Clipboard>& clipboard) 
         // Check if it intercepts the DUT
         auto globalIntercept = m_detector->getIntercept(track.get());
         auto localIntercept = m_detector->globalToLocal(globalIntercept);
+
+        bool is_within_efficiency_roi = true;
+        if(m_efficiency_roi_col_.has_value()) {
+            int col = static_cast<int>(m_detector->getColumn(localIntercept));
+            is_within_efficiency_roi &= (col >= m_efficiency_roi_col_->first && col <= m_efficiency_roi_col_->second);
+        }
+        if(m_efficiency_roi_row_.has_value()) {
+            int row = static_cast<int>(m_detector->getRow(localIntercept));
+            is_within_efficiency_roi &= (row >= m_efficiency_roi_row_->first && row <= m_efficiency_roi_row_->second);
+        }
 
         LOG(TRACE) << " Checking if track is outside DUT area";
         if(!m_detector->hasIntercept(track.get(), spatial_cut_sensoredge)) {
@@ -446,6 +592,71 @@ StatusCode AnalysisEfficiency::run(const std::shared_ptr<Clipboard>& clipboard) 
         // Count this as reference track:
         total_tracks++;
 
+        // Accidental association rate (f_acc): place the same-shaped search window at deliberately shifted
+        // positions (away from the real track intercept) and check whether a real DUT cluster falls into it by
+        // chance. Repeated for each configured shift direction and each window width (n x detector resolution).
+        if(m_calculate_accidental_rate) {
+            for(size_t iDir = 0; iDir < m_accidental_shifts.size(); iDir++) {
+                auto& shift = m_accidental_shifts.at(iDir);
+                ROOT::Math::XYZPoint shiftedLocal(
+                    localIntercept.x() + shift.x(), localIntercept.y() + shift.y(), localIntercept.z());
+
+                // Discard if the shifted position falls outside the sensor's active area (same tolerance as used
+                // for the real intercept above), so f_acc is not biased by edge effects introduced by the shift
+                // itself.
+                double shifted_row = m_detector->getRow(shiftedLocal);
+                double shifted_col = m_detector->getColumn(shiftedLocal);
+                bool shifted_inside_sensor =
+                    !(shifted_row < spatial_cut_sensoredge - 0.5 ||
+                      shifted_row > (m_detector->nPixels().Y() - spatial_cut_sensoredge - 0.5) ||
+                      shifted_col < spatial_cut_sensoredge - 0.5 ||
+                      shifted_col > (m_detector->nPixels().X() - spatial_cut_sensoredge - 0.5));
+                if(!shifted_inside_sensor) {
+                    continue;
+                }
+
+                std::vector<bool> hit_at_n(m_accidental_window_n_sigma.size(), false);
+
+                for(auto& cluster : clusters) {
+                    if(std::abs((track->timestamp() - cluster->timestamp()) - m_accidental_time_mean) >
+                       m_accidental_time_cut) {
+                        continue;
+                    }
+                    auto clusterLocal = cluster->local();
+                    double dx = shiftedLocal.x() - clusterLocal.x();
+                    double dy = shiftedLocal.y() - clusterLocal.y();
+
+                    // Normalized distance at n=1 sigma. The cut at n sigma is norm_unit <= n*n, which holds for
+                    // both the elliptic and the rectangular/max cut since both scale linearly with n.
+                    double norm_unit;
+                    if(m_accidental_elliptic_cut) {
+                        norm_unit = (dx * dx) / (m_accidental_spatial_res.x() * m_accidental_spatial_res.x()) +
+                                    (dy * dy) / (m_accidental_spatial_res.y() * m_accidental_spatial_res.y());
+                    } else {
+                        norm_unit = std::max((dx * dx) / (m_accidental_spatial_res.x() * m_accidental_spatial_res.x()),
+                                             (dy * dy) / (m_accidental_spatial_res.y() * m_accidental_spatial_res.y()));
+                    }
+
+                    if(norm_unit <= accidental_n_sigma_max * accidental_n_sigma_max) {
+                        hAccidentalClusterDistance.at(iDir)->Fill(dx, dy);
+                    }
+                    for(size_t iN = 0; iN < m_accidental_window_n_sigma.size(); iN++) {
+                        auto n = m_accidental_window_n_sigma.at(iN);
+                        if(norm_unit <= n * n) {
+                            hit_at_n.at(iN) = true;
+                        }
+                    }
+                }
+
+                for(size_t iN = 0; iN < m_accidental_window_n_sigma.size(); iN++) {
+                    m_accidental_total.at(iDir).at(iN)++;
+                    if(hit_at_n.at(iN)) {
+                        m_accidental_matched.at(iDir).at(iN)++;
+                    }
+                }
+            }
+        }
+
         // Calculate in-pixel position of track in microns
         auto inpixel = m_detector->inPixel(localIntercept);
         auto xmod = inpixel.X();
@@ -477,6 +688,7 @@ StatusCode AnalysisEfficiency::run(const std::shared_ptr<Clipboard>& clipboard) 
             auto distance =
                 ROOT::Math::XYZVector(localIntercept.x() - clusterLocal.x(), localIntercept.y() - clusterLocal.y(), 0);
             hDistanceCluster_track->Fill(distance.X(), distance.Y());
+            hDistanceCluster_track_fine->Fill(distance.X(), distance.Y());
             hDistanceCluster->Fill(std::sqrt(distance.Mag2()));
         }
 
@@ -497,14 +709,18 @@ StatusCode AnalysisEfficiency::run(const std::shared_ptr<Clipboard>& clipboard) 
         if(is_within_roi) {
             hPixelEfficiencyMap_trackPos_TProfile->Fill(xmod_um, ymod_um, has_associated_cluster);
             hPixelEfficiencyMap_trackPos->Fill(has_associated_cluster, xmod_um, ymod_um);
-            eTotalEfficiency->Fill(has_associated_cluster, 0); // use 0th bin for total efficiency
-            efficiencyColumns->Fill(has_associated_cluster, m_detector->getColumn(localIntercept));
-            efficiencyRows->Fill(has_associated_cluster, m_detector->getRow(localIntercept));
-            efficiencyVsTime->Fill(has_associated_cluster, track->timestamp() / 1e9);     // convert nanoseconds to seconds
-            efficiencyVsTimeLong->Fill(has_associated_cluster, track->timestamp() / 1e9); // convert nanoseconds to seconds
-            if(isWithinInPixelROI) {
+            if(is_within_efficiency_roi) {
+                eTotalEfficiency->Fill(has_associated_cluster, 0);
+                efficiencyColumns->Fill(has_associated_cluster, m_detector->getColumn(localIntercept));
+                efficiencyRows->Fill(has_associated_cluster, m_detector->getRow(localIntercept));
+                efficiencyVsTime->Fill(has_associated_cluster, track->timestamp() / 1e9);
+                efficiencyVsTimeLong->Fill(has_associated_cluster, track->timestamp() / 1e9);
+                hPixelEfficiencyMap_effROI_trackPos_TProfile->Fill(xmod_um, ymod_um, has_associated_cluster);
+                hPixelEfficiencyMap_effROI_trackPos->Fill(has_associated_cluster, xmod_um, ymod_um);
+            }
+            if(isWithinInPixelROI && is_within_efficiency_roi) {
                 hPixelEfficiencyMap_inPixelROI_trackPos_TProfile->Fill(xmod_um, ymod_um, has_associated_cluster);
-                eTotalEfficiency_inPixelROI->Fill(has_associated_cluster, 0); // use 0th bin for total efficiency
+                eTotalEfficiency_inPixelROI->Fill(has_associated_cluster, 0);
             }
         }
 
@@ -568,8 +784,7 @@ StatusCode AnalysisEfficiency::run(const std::shared_ptr<Clipboard>& clipboard) 
         int fake_hits = 0;
         int fake_clusters = 0;
 
-        // get and iterate dut clusters from clipboard
-        auto clusters = clipboard->getData<Cluster>(m_detector->getName());
+        // iterate dut clusters (already fetched above)
         for(auto& cluster : clusters) {
 
             bool track_too_close = false;
@@ -636,8 +851,7 @@ StatusCode AnalysisEfficiency::run(const std::shared_ptr<Clipboard>& clipboard) 
         // track!
         if(!track_in_active) {
 
-            // get and iterate dut clusters from clipboard
-            auto clusters = clipboard->getData<Cluster>(m_detector->getName());
+            // iterate dut clusters (already fetched above)
             for(auto& cluster : clusters) {
                 fake_clusters++;
                 hFakeClusterCharge->Fill(cluster->charge());
@@ -697,5 +911,91 @@ void AnalysisEfficiency::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
     // normalize fake rate map, if it exists
     if(hFakeClusterPerEvent->GetEntries() > 0) {
         fakePixelPerEventMap->Scale(1. / hFakePixelPerEvent->GetEntries());
+    }
+
+    if(m_calculate_accidental_rate) {
+        TDirectory* accidental_dir = getROOTDirectory()->GetDirectory("accidental_rate");
+
+        const auto n_dir = m_accidental_shifts.size();
+        const auto n_sig = m_accidental_window_n_sigma.size();
+
+        // f_acc(n) per shift direction
+        std::vector<std::vector<double>> f_acc(n_dir, std::vector<double>(n_sig, 0.));
+        for(size_t iDir = 0; iDir < n_dir; iDir++) {
+            auto* g = new TGraphAsymmErrors(static_cast<int>(n_sig));
+            std::string name = "fAccVsWindow_dir" + std::to_string(iDir);
+            g->SetName(name.c_str());
+            g->SetTitle(Form("f_acc vs window width (shift %.3f,%.3f mm);window width [#sigma];f_{acc}",
+                             m_accidental_shifts.at(iDir).x(),
+                             m_accidental_shifts.at(iDir).y()));
+            for(size_t iN = 0; iN < n_sig; iN++) {
+                long total = m_accidental_total.at(iDir).at(iN);
+                long matched = m_accidental_matched.at(iDir).at(iN);
+                double f = total > 0 ? static_cast<double>(matched) / static_cast<double>(total) : 0.;
+                double lo = f - TEfficiency::ClopperPearson(
+                                    static_cast<int>(total), static_cast<int>(matched), 0.683, false);
+                double hi = TEfficiency::ClopperPearson(
+                                static_cast<int>(total), static_cast<int>(matched), 0.683, true) -
+                            f;
+                f_acc.at(iDir).at(iN) = f;
+                g->SetPoint(static_cast<int>(iN), m_accidental_window_n_sigma.at(iN), f);
+                g->SetPointError(static_cast<int>(iN), 0, 0, lo, hi);
+            }
+            accidental_dir->Add(g);
+        }
+
+        // Average f_acc(n) across shift directions; the spread across directions is taken as the systematic
+        // uncertainty due to non-uniform occupancy (beam profile) around the real track position.
+        auto* gAvg = new TGraphErrors(static_cast<int>(n_sig));
+        gAvg->SetName("fAccVsWindow_average");
+        gAvg->SetTitle("f_acc vs window width, averaged over shift directions;window width [#sigma];f_{acc}");
+        auto* gEpsCorr = new TGraph(static_cast<int>(n_sig));
+        gEpsCorr->SetName("epsilonCorrVsWindow");
+        gEpsCorr->SetTitle("Corrected efficiency vs window width;window width [#sigma];#epsilon_{corr} [%]");
+
+        // Estimated number of tracks that were truly inefficient but got counted as matched because the
+        // (shifted-window-calibrated) accidental rate f_acc caught an unrelated cluster: of the
+        // (1 - epsilon_corr) * total_tracks truly inefficient tracks, a fraction f_acc is expected to have been
+        // accidentally matched. This is a statistical expectation value, not a per-track tag: individual
+        // accidentally-matched tracks cannot be identified from f_acc alone.
+        auto* gNAccidental = new TGraph(static_cast<int>(n_sig));
+        gNAccidental->SetName("nAccidentalVsWindow");
+        gNAccidental->SetTitle(
+            "Estimated number of accidentally-matched (truly inefficient) tracks vs window width;window width "
+            "[#sigma];estimated accidental-matched tracks");
+
+        LOG(STATUS) << "Accidental association rate f_acc(n), averaged over " << n_dir
+                    << " shift direction(s), and resulting epsilon_corr(n):";
+        for(size_t iN = 0; iN < n_sig; iN++) {
+            double sum = 0., sum2 = 0.;
+            for(size_t iDir = 0; iDir < n_dir; iDir++) {
+                sum += f_acc.at(iDir).at(iN);
+                sum2 += f_acc.at(iDir).at(iN) * f_acc.at(iDir).at(iN);
+            }
+            double mean = sum / static_cast<double>(n_dir);
+            double variance =
+                n_dir > 1 ? (sum2 / static_cast<double>(n_dir) - mean * mean) * static_cast<double>(n_dir) /
+                                static_cast<double>(n_dir - 1)
+                          : 0.;
+            double stddev = variance > 0 ? std::sqrt(variance) : 0.;
+
+            double epsRaw = totalEff / 100.;
+            double epsCorr = (1. - mean) > 0 ? (epsRaw - mean) / (1. - mean) : 0.;
+            double n_truly_inefficient = (1. - epsCorr) * static_cast<double>(total_tracks);
+            double n_accidental = mean * n_truly_inefficient;
+
+            gAvg->SetPoint(static_cast<int>(iN), m_accidental_window_n_sigma.at(iN), mean);
+            gAvg->SetPointError(static_cast<int>(iN), 0, stddev);
+            gEpsCorr->SetPoint(static_cast<int>(iN), m_accidental_window_n_sigma.at(iN), epsCorr * 100.);
+            gNAccidental->SetPoint(static_cast<int>(iN), m_accidental_window_n_sigma.at(iN), n_accidental);
+
+            LOG(STATUS) << "  n=" << m_accidental_window_n_sigma.at(iN) << " sigma: f_acc = " << (mean * 100.) << " +- "
+                        << (stddev * 100.) << " %  ->  epsilon_corr = " << (epsCorr * 100.)
+                        << " %  ->  estimated accidental-matched tracks = " << n_accidental << " / " << total_tracks
+                        << " (of ~" << n_truly_inefficient << " truly inefficient)";
+        }
+        accidental_dir->Add(gAvg);
+        accidental_dir->Add(gEpsCorr);
+        accidental_dir->Add(gNAccidental);
     }
 }

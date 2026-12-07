@@ -25,6 +25,7 @@ Correlations::Correlations(Configuration& config, std::shared_ptr<Detector> dete
     config_.setDefault<bool>("do_time_cut", false);
     config_.setDefault<bool>("correlation_vs_time", false);
     config_.setDefault<double>("time_binning", Units::get<double>(1, "ns"));
+    config_.setDefault<double>("time_binning_fine", Units::get<double>(0.1, "ns"));
 
     if(config_.count({"time_cut_rel", "time_cut_abs"}) == 0) {
         config_.setDefault("time_cut_rel", 3.0);
@@ -36,11 +37,17 @@ Correlations::Correlations(Configuration& config, std::shared_ptr<Detector> dete
 
     corr_vs_time_ = config_.get<bool>("correlation_vs_time");
     time_binning_ = config_.get<double>("time_binning");
+    time_binning_fine_ = config_.get<double>("time_binning_fine");
 
     // Plotting
     config_.setDefault<double>("range_abs", Units::get<double>(10, "mm"));
     config_.setDefault<int>("nbins_global", 1000);
     config_.setDefault<int>("output_plots_trigger_max", 100000);
+    config_.setDefault<int>("trend_nbins", 200);
+    trend_nbins_ = config_.get<int>("trend_nbins");
+    if(trend_nbins_ < 1) {
+        throw InvalidValueError(config_, "trend_nbins", "must be at least 1");
+    }
 }
 
 void Correlations::initialize() {
@@ -83,6 +90,33 @@ StatusCode Correlations::run(const std::shared_ptr<Clipboard>& clipboard) {
     for(auto& cluster : clusters) {
         hitmap_clusters->Fill(cluster->column(), cluster->row());
     }
+    if(clusters.size() >= 2) {
+        for(auto& cluster : clusters) {
+            hitmap_clusters_mult2->Fill(cluster->column(), cluster->row());
+        }
+    }
+    if(!clusters.empty()) {
+        auto multiplicity = static_cast<int>(clusters.size());
+        auto it = hitmap_clusters_multiplicity_.find(multiplicity);
+        if(it == hitmap_clusters_multiplicity_.end()) {
+            std::string name = "hitmap_clusters_mult" + std::to_string(multiplicity);
+            std::string title = m_detector->getName() + ": hitmap of clusters, events with cluster multiplicity == " +
+                                std::to_string(multiplicity) + ";x [px];y [px];events";
+            cluster_multiplicity_dir_->cd();
+            auto* hist = new TH2F(name.c_str(),
+                                  title.c_str(),
+                                  m_detector->nPixels().X(),
+                                  -0.5,
+                                  m_detector->nPixels().X() - 0.5,
+                                  m_detector->nPixels().Y(),
+                                  -0.5,
+                                  m_detector->nPixels().Y() - 0.5);
+            it = hitmap_clusters_multiplicity_.emplace(multiplicity, hist).first;
+        }
+        for(auto& cluster : clusters) {
+            it->second->Fill(cluster->column(), cluster->row());
+        }
+    }
 
     // Get the first trigger ID contained in the event (note: this does no sorting, just gets the first map element)
     auto event = clipboard->getEvent();
@@ -96,6 +130,11 @@ StatusCode Correlations::run(const std::shared_ptr<Clipboard>& clipboard) {
     auto reference = get_reference();
     auto referencePixels = clipboard->getData<Pixel>(reference->getName());
     auto referenceClusters = clipboard->getData<Cluster>(reference->getName());
+
+    // Correlation trend vs trigger ID (one entry per event)
+    if(correlationTrendX != nullptr && !triggerlist.empty()) {
+        fillCorrelationTrend(firsttrigger, clusters, referenceClusters);
+    }
     // Loop over reference plane pixels:
     for(auto& refPixel : referencePixels) {
         for(auto& pixel : pixels) {
@@ -107,6 +146,7 @@ StatusCode Correlations::run(const std::shared_ptr<Clipboard>& clipboard) {
 
             double timeDiff = refPixel->timestamp() - pixel->timestamp();
             correlationTime_px->Fill(static_cast<double>(Units::convert(timeDiff, "ns")));
+            correlationTime_px_fine->Fill(static_cast<double>(Units::convert(timeDiff, "ns")));
             if(corr_vs_time_) {
                 correlationTimeOverTime_px->Fill(static_cast<double>(Units::convert(pixel->timestamp(), "s")), timeDiff);
                 correlationTimeOverPixelRawValue_px->Fill(pixel->raw(), timeDiff);
@@ -163,6 +203,7 @@ StatusCode Correlations::run(const std::shared_ptr<Clipboard>& clipboard) {
             }
 
             correlationTime->Fill(timeDifference); // time difference in ns
+            correlationTime_fine->Fill(timeDifference);
             LOG(DEBUG) << "Time difference: " << Units::display(timeDifference, {"ns", "us"})
                        << ", Time ref. cluster: " << Units::display(refCluster->timestamp(), {"ns", "us"})
                        << ", Time cluster: " << Units::display(cluster->timestamp(), {"ns", "us"});
@@ -214,6 +255,19 @@ void Correlations::bookStandardHistograms(int trigger_max,
                                m_detector->nPixels().Y(),
                                -0.5,
                                m_detector->nPixels().Y() - 0.5);
+    title = m_detector->getName() + ": hitmap of clusters, events with cluster multiplicity #geq2;x [px];y [px];events";
+    hitmap_clusters_mult2 = new TH2F("hitmap_clusters_mult2",
+                                     title.c_str(),
+                                     m_detector->nPixels().X(),
+                                     -0.5,
+                                     m_detector->nPixels().X() - 0.5,
+                                     m_detector->nPixels().Y(),
+                                     -0.5,
+                                     m_detector->nPixels().Y() - 0.5);
+
+    // Subdirectory for hitmaps split by exact cluster multiplicity, booked lazily in run() as new
+    // multiplicity values are encountered
+    cluster_multiplicity_dir_ = getROOTDirectory()->mkdir("cluster_multiplicity");
 
     // Correlation plots (with central bin centered around 0)
     title = m_detector->getName() + ": correlation X;x_{ref}-x [mm];events";
@@ -248,6 +302,11 @@ void Correlations::bookStandardHistograms(int trigger_max,
                                static_cast<int>(2. * time_cut_ / time_binning_),
                                -1 * time_cut_ - time_binning_ / 2.,
                                time_cut_ - time_binning_ / 2.);
+    correlationTime_fine = new TH1F("correlationTime_fine",
+                                    title.c_str(),
+                                    static_cast<int>(2. * time_cut_ / time_binning_fine_),
+                                    -1 * time_cut_ - time_binning_fine_ / 2.,
+                                    time_cut_ - time_binning_fine_ / 2.);
 
     // less bins for 2D histogramms
     int nbins_global_2D = nbins_global / 5;
@@ -359,6 +418,11 @@ void Correlations::bookStandardHistograms(int trigger_max,
                                   static_cast<int>(2. * time_cut_ / time_binning_),
                                   -1 * time_cut_ - time_binning_ / 2.,
                                   time_cut_ - time_binning_ / 2.);
+    correlationTime_px_fine = new TH1F("correlationTime_px_fine",
+                                       title.c_str(),
+                                       static_cast<int>(2. * time_cut_ / time_binning_fine_),
+                                       -1 * time_cut_ - time_binning_fine_ / 2.,
+                                       time_cut_ - time_binning_fine_ / 2.);
     title = m_detector->getName() + "Reference cluster time stamp - cluster time stamp;t_{ref}-t [1/40MHz];events";
     correlationTimeInt = new TH1F("correlationTimeInt", title.c_str(), 8000, -40005, 39995);
 
@@ -511,6 +575,76 @@ void Correlations::bookStandardHistograms(int trigger_max,
 
     title = m_detector->getName() + ": TimerSignal event time;t [s];events";
     eventTimesTimerSignal = new TH1F("eventTimesTimerSignal", title.c_str(), 3000000, -1e-5, 300 - 1e-5);
+
+    // Correlation trend vs event trigger ID (= l1idC for EventLoaderMALTA, l1id with use_l1id = true),
+    // like OnlineMonitor's "Corr Trends": one entry per event, mean of the reference clusters minus mean
+    // of this plane's clusters. The x axis starts at 0, extends automatically and is rebinned so it never
+    // has more than trend_nbins bins. Not booked for the reference plane (always 0 there).
+    if(m_detector->getName() != reference->getName()) {
+        getROOTDirectory()->cd();
+        title = m_detector->getName() + ": correlation X trend (mean per event);event trigger ID (l1idC for MALTA);<x_{" +
+                reference->getName() + "}> - <x_{" + m_detector->getName() + "}> [mm]";
+        correlationTrendX = new TProfile("correlationTrendX", title.c_str(), trend_nbins_, 0, trend_nbins_);
+        correlationTrendX->SetCanExtend(TH1::kAllAxes);
+        title = m_detector->getName() + ": correlation Y trend (mean per event);event trigger ID (l1idC for MALTA);<y_{" +
+                reference->getName() + "}> - <y_{" + m_detector->getName() + "}> [mm]";
+        correlationTrendY = new TProfile("correlationTrendY", title.c_str(), trend_nbins_, 0, trend_nbins_);
+        correlationTrendY->SetCanExtend(TH1::kAllAxes);
+    }
+}
+
+void Correlations::fillCorrelationTrend(uint32_t trigger_id,
+                                        const ClusterVector& clusters,
+                                        const ClusterVector& referenceClusters) {
+    if(referenceClusters.empty()) {
+        return;
+    }
+
+    // Reference plane: mean position and mean time of all its clusters
+    double xRef = 0., yRef = 0., tRef = 0.;
+    for(auto& refCluster : referenceClusters) {
+        xRef += refCluster->global().x();
+        yRef += refCluster->global().y();
+        tRef += refCluster->timestamp();
+    }
+    auto nRef = static_cast<double>(referenceClusters.size());
+    xRef /= nRef;
+    yRef /= nRef;
+    tRef /= nRef;
+
+    // This plane: same selection as the correlation plots -- inside the ROI and, with do_time_cut,
+    // within time_cut of the reference (here: of the mean reference cluster time)
+    double x = 0., y = 0.;
+    int n = 0;
+    for(auto& cluster : clusters) {
+        if(!m_detector->isWithinROI(cluster.get())) {
+            continue;
+        }
+        if(do_time_cut_ && std::abs(tRef - cluster->timestamp()) >= time_cut_) {
+            continue;
+        }
+        x += cluster->global().x();
+        y += cluster->global().y();
+        n++;
+    }
+    if(n == 0) {
+        return;
+    }
+
+    auto id = static_cast<double>(trigger_id);
+    correlationTrendX->Fill(id, xRef - x / n);
+    correlationTrendY->Fill(id, yRef - y / n);
+
+    // Keep the number of bins bounded: SetCanExtend doubles the range (and the bin count) when a trigger
+    // ID beyond the axis arrives, so the bin count is always trend_nbins * 2^k; merge it back to
+    // trend_nbins (same as OnlineMonitor). RebinX with a non-divisor would move the last bins to the
+    // overflow, hence the divisibility check.
+    for(auto* p : {correlationTrendX, correlationTrendY}) {
+        int nbins = p->GetNbinsX();
+        if(nbins > trend_nbins_ && nbins % trend_nbins_ == 0) {
+            p->RebinX(nbins / trend_nbins_);
+        }
+    }
 }
 
 void Correlations::bookAuxiliaryHistograms() {

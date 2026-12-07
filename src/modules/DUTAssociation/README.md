@@ -24,6 +24,7 @@ The other option is to compare the distance between the cluster center and the t
 * `elliptic_cut`: If set true, the spatial cuts define an ellipse, otherwise they define a rectangle. Defaults to `true`.
 * `time_cut_rel`: Number of standard deviations the `time_resolution` of the detector plane will be multiplied by. This value is then used as the maximum time difference allowed between a DUT cluster and track for association. By default, a relative time cut is applied. Absolute and relative time cuts are mutually exclusive. Defaults to `3.0`.
 * `time_cut_abs`: Specifies an absolute value for the maximum time difference allowed between DUT cluster and track for association. Absolute and relative time cuts are mutually exclusive. No default value.
+* `time_cut_mean`: Centre of the time window, i.e. the expected `t_track - t_cluster` (same sign as `residualsTime` in `AnalysisDUT`). A cluster is associated only if `|(t_track - t_cluster) - time_cut_mean|` is not larger than the time cut (`time_cut_abs`, or `time_cut_rel` x `time_resolution`), so a DUT with a constant time offset can use a window centred on its offset instead of on zero. Defaults to `0`, which is the original symmetric cut.
 * `use_cluster_centre`: If set true, the cluster centre will be compared to the track position for the spatial cut. If false, the nearest pixel in the cluster will be used. Defaults to `false`.
 * `charge_cut`: Minimum cluster charge to associate a cluster to the DUT. Defaults to 0.0.
 
@@ -34,7 +35,9 @@ For the DUT, the following plots are produced:
 * Histograms of the distance in X/Y from the cluster to the pixel closest to the track for various cluster sizes
 * Histogram of the number of associated clusters per track
 * Histogram of the number of clusters discarded by a given cut
-* 2D Histogram with the distance between a track and all DUT clusters of the event
+* 2D Histogram with the distance between a track and all DUT clusters of the event (`hDist_trackCluster_2D`), covering the full sensor at coarse binning, and a zoomed-in version around the configured spatial cut (`hDist_trackCluster_2D_fine`, range +/- 3x `spatial_cut`, 200 bins per axis) to judge whether the distribution flattens out beyond the cut (accidental background) or still shows a real tail (residual/resolution effect)
+* Hit map, in pixel column/row, of clusters associated to a track (`hClusterHitMap`)
+* Hit map, in pixel column/row, of the individual pixels belonging to clusters associated to a track (`hPixelHitMap`)
 
 ### Usage
 ```toml

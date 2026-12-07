@@ -203,11 +203,25 @@ void Prealignment::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
             LOG(DEBUG) << "Fit range in y direction from: " << Units::display(fit_low_y, {"mm", "um"}) << " to "
                        << Units::display(fit_high_y, {"mm", "um"});
 
-            correlationX->Fit("gaus", "Q", "", fit_low_x, fit_high_x);
-            correlationY->Fit("gaus", "Q", "", fit_low_y, fit_high_y);
+            // Use independently-named, explicitly-seeded TF1 instances rather than fitting the "gaus" string
+            // directly: ROOT resolves that name to a single global, shared TF1, so a second Fit("gaus", ...)
+            // call inherits the *first* call's converged parameters as its own starting point instead of fresh
+            // estimates from its own histogram. With a narrow peak on a wide fit range (as here) that stale
+            // seed can pull Minuit to a spurious local minimum far from the true peak, particularly at high
+            // statistics where the chi2 landscape is sharp enough to trap it there.
+            TF1 fit_x_func("prealign_fit_x", "gaus", fit_low_x, fit_high_x);
+            fit_x_func.SetParameters(correlationX->GetBinContent(binMaxX),
+                                     correlationX->GetXaxis()->GetBinCenter(binMaxX),
+                                     correlationX->GetRMS());
+            correlationX->Fit(&fit_x_func, "QR");
+            shift_X = fit_x_func.GetParameter(1);
 
-            shift_X = correlationX->GetFunction("gaus")->GetParameter(1);
-            shift_Y = correlationY->GetFunction("gaus")->GetParameter(1);
+            TF1 fit_y_func("prealign_fit_y", "gaus", fit_low_y, fit_high_y);
+            fit_y_func.SetParameters(correlationY->GetBinContent(binMaxY),
+                                     correlationY->GetXaxis()->GetBinCenter(binMaxY),
+                                     correlationY->GetRMS());
+            correlationY->Fit(&fit_y_func, "QR");
+            shift_Y = fit_y_func.GetParameter(1);
 
             if(align_time_) {
                 int binMaxTime = correlationTime_->GetMaximumBin();
@@ -215,8 +229,12 @@ void Prealignment::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
                     correlationTime_->GetXaxis()->GetBinCenter(binMaxTime) - m_detector->getTimeResolution() * fit_range_rel;
                 double fit_high_t =
                     correlationTime_->GetXaxis()->GetBinCenter(binMaxTime) + m_detector->getTimeResolution() * fit_range_rel;
-                correlationTime_->Fit("gaus", "Q", "", fit_low_t, fit_high_t);
-                shift_T = correlationTime_->GetFunction("gaus")->GetParameter(1);
+                TF1 fit_t_func("prealign_fit_t", "gaus", fit_low_t, fit_high_t);
+                fit_t_func.SetParameters(correlationTime_->GetBinContent(binMaxTime),
+                                         correlationTime_->GetXaxis()->GetBinCenter(binMaxTime),
+                                         correlationTime_->GetRMS());
+                correlationTime_->Fit(&fit_t_func, "QR");
+                shift_T = fit_t_func.GetParameter(1);
             }
         } else if(method == PrealignMethod::MEAN) {
             shift_X = correlationX->GetMean();

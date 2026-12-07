@@ -27,6 +27,7 @@ AlignmentMillepede::AlignmentMillepede(Configuration& config, std::vector<std::s
     : Module(config, std::move(detectors)) {
 
     config_.setDefault<bool>("exclude_dut", false);
+    config_.setDefault<bool>("legacy_slope", false);
     config_.setDefaultArray<bool>("dofs", {true, true, false, true, true, true});
     config_.setDefault<size_t>("iterations", 5);
     config_.setDefault<double>("residual_cut", 0.05);
@@ -37,6 +38,7 @@ AlignmentMillepede::AlignmentMillepede(Configuration& config, std::vector<std::s
 
     m_excludeDUT = config_.get<bool>("exclude_dut");
     m_dofs = config_.getArray<bool>("dofs");
+    m_legacy_slope = config_.get<bool>("legacy_slope");
     m_nIterations = config_.get<size_t>("iterations");
     m_rescut = config_.get<double>("residual_cut");
     m_rescut_init = config_.get<double>("residual_cut_init");
@@ -281,8 +283,17 @@ bool AlignmentMillepede::putTrack(Track* track, const size_t nPlanes) {
 
     /// Refit the track for the reference states.
     track->fit();
-    const double tx = track->getState(track->getClusters().front()->detectorID()).X();
-    const double ty = track->getState(track->getClusters().front()->detectorID()).Y();
+    // Track slopes dx/dz, dy/dz, used in the derivatives of Z and of the rotations (LHCb-2005-101).
+    // legacy_slope reproduces the old behaviour, which took the track POSITION at the first plane instead.
+    double tx, ty;
+    if(m_legacy_slope) {
+        tx = track->getState(track->getClusters().front()->detectorID()).X();
+        ty = track->getState(track->getClusters().front()->detectorID()).Y();
+    } else {
+        const auto dir = track->getDirection(track->getClusters().front()->detectorID());
+        tx = dir.X() / dir.Z();
+        ty = dir.Y() / dir.Z();
+    }
 
     // Iterate over each cluster on the track.
     for(auto& cluster : track->getClusters()) {
@@ -782,7 +793,11 @@ bool AlignmentMillepede::fitGlobal() {
             }
 
             std::vector<Equation> equations(m_equations[i].begin(), m_equations[i].end());
-            for(auto equation : equations) {
+            // Update the non-linear global derivatives with the refitted track slopes (by reference, so that the refit
+            // below uses them; legacy_slope keeps the old copy, which discarded the update).
+            for(auto& equation : equations) {
+                if(m_legacy_slope)
+                    break;
                 const size_t nG = equation.derG.size();
                 for(size_t j = 0; j < nG; ++j) {
                     const double t = localParams[i][static_cast<size_t>(equation.indNL[j])];

@@ -50,6 +50,14 @@ namespace corryvreckan {
         std::map<std::string, TH1F*> telescopeResolutionX;
         std::map<std::string, TH1F*> telescopeResolutionY;
 
+        // Add hist. 
+        std::map<std::string, TH1F*> instinctResolutionX;
+        std::map<std::string, TH1F*> instinctResolutionY;
+
+        std::map<std::string, TH1F*> observedResidualX;
+        std::map<std::string, TH1F*> observedResidualY;
+
+
         std::map<std::string, TH1F*> pxTimeMinusSeedTime;
         std::map<std::string, TH2F*> pxTimeMinusSeedTime_vs_pxCharge;
         std::map<std::string, TH2F*> pxTimeMinusSeedTime_vs_pxCharge_2px;

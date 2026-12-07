@@ -15,6 +15,7 @@
 #include <TH3F.h>
 #include <TProfile.h>
 #include <TProfile2D.h>
+#include <TTree.h>
 #include <iostream>
 #include "core/module/Module.hpp"
 #include "objects/Cluster.hpp"
@@ -45,6 +46,13 @@ namespace corryvreckan {
         double quantile_cut_;
         int min_cell_content_;
         bool update_;
+
+        // optional per-multiplet output (output_kink_tree = true): position at the scatterer and kink,
+        // for combining several runs offline (e.g. a sample imaged at several positions)
+        bool output_kink_tree_;
+        TTree* kink_tree_{nullptr};
+        float tree_x_{}, tree_y_{}, tree_kink_x_{}, tree_kink_y_{};
+        int tree_event_{};
 
         int n_cells_x, n_cells_y;
 

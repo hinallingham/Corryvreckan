@@ -58,9 +58,16 @@ namespace corryvreckan {
         std::optional<long unsigned> min_clusters_per_reference_{};
         std::optional<long unsigned> max_clusters_per_reference_{};
         std::optional<long unsigned> min_cluster_size_{};
+        std::optional<long unsigned> max_cluster_size_{};
+        std::optional<long unsigned> coincidence_cluster_threshold_{};
+        std::optional<long unsigned> min_coincident_planes_{};
         std::optional<double> min_event_duration_{};
         std::optional<double> max_event_duration_{};
         bool filter_duts_{};
+
+        // Top-up veto: trigger IDs (l1idC) of top-up injections, from a CSV (trigger ID, hits) with hits >= topup_min_hits,
+        // each widened to [id - topup_veto_before, id + topup_veto_after]; merged and sorted
+        std::vector<std::array<uint64_t, 2>> topup_veto_windows_{};
 
         bool only_tracks_on_dut_{};
         std::map<std::string, std::function<bool(const std::string&)>> tag_filter_funcs_{};
@@ -71,6 +78,18 @@ namespace corryvreckan {
          * @return true if the event is within one of the trigger windows, false otherwise
          */
         bool filter_trigger_windows(const std::shared_ptr<Clipboard>& clipboard);
+
+        /**
+         * @brief Function to read the top-up CSV and build the veto windows
+         */
+        void load_topup_windows();
+
+        /**
+         * @brief Function to filter events close in trigger ID to a top-up
+         * @param clipboard with the current event
+         * @return true if a trigger ID of the event is within a top-up veto window, false otherwise
+         */
+        bool filter_topup(const std::shared_ptr<Clipboard>& clipboard);
 
         /**
          * @brief Function to filter events based on the number of tracks
@@ -85,6 +104,23 @@ namespace corryvreckan {
          * @return true if number of clusters on one plane is not within specified range, false otherwise
          */
         bool filter_cluster(const std::shared_ptr<Clipboard>& clipboard);
+
+        /**
+         * @brief Function to filter events based on a maximum cluster size, checked on every regular
+         * detector including DUTs
+         * @param clipboard with the current event
+         * @return true if any cluster on any (non-`Auxiliary`) detector exceeds `max_cluster_size`, false
+         * otherwise
+         */
+        bool filter_max_cluster_size(const std::shared_ptr<Clipboard>& clipboard);
+
+        /**
+         * @brief Function to filter events based on multiple non-DUT planes being busy at the same time
+         * @param clipboard with the current event
+         * @return true if at least `min_coincident_planes_` planes simultaneously have a cluster count at or
+         * above `coincidence_cluster_threshold_`, false otherwise
+         */
+        bool filter_cluster_coincidence(const std::shared_ptr<Clipboard>& clipboard);
 
         /**
          * @brief Function to filter events based on event duration

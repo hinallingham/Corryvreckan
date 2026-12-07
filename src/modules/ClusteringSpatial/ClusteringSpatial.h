@@ -13,9 +13,12 @@
 #define ClusteringSpatial_H 1
 
 #include <TCanvas.h>
+#include <TDirectory.h>
+#include <TGraph.h>
 #include <TH1F.h>
 #include <TH2F.h>
 #include <iostream>
+#include <map>
 #include "core/module/Module.hpp"
 #include "objects/Cluster.hpp"
 
@@ -32,6 +35,7 @@ namespace corryvreckan {
         // Functions
         void initialize() override;
         StatusCode run(const std::shared_ptr<Clipboard>& clipboard) override;
+        void finalize(const std::shared_ptr<ReadonlyClipboard>& clipboard) override;
 
     private:
         std::shared_ptr<Detector> m_detector;
@@ -50,12 +54,22 @@ namespace corryvreckan {
         TH1F* clusterTimes;
         TH1F* clusterUncertaintyX;
         TH1F* clusterUncertaintyY;
+        TGraph* clusterVsEvent;
+        TGraph* clusterVsEventFiltered;
+
+        // Cluster size distribution per cluster multiplicity, created on demand
+        TDirectory* clusterSizePerMultiplicityDir;
+        std::map<int, TH1F*> clusterSizePerMultiplicity;
+        long long m_event_count{0};
+        long long m_event_count_filtered{0};
+        int m_filter_max_clusters;
 
         bool useTriggerTimestamp;
         bool chargeWeighting;
         bool rejectByROI;
         int neighbor_radius_row_;
         int neighbor_radius_col_;
+        int m_max_cluster_size;
     };
 } // namespace corryvreckan
 #endif // ClusteringSpatial_H

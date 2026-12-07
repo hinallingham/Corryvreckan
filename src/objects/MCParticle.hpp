@@ -29,8 +29,9 @@ namespace corryvreckan {
                    int particle_id,
                    ROOT::Math::XYZPoint local_start_point,
                    ROOT::Math::XYZPoint local_end_point,
-                   double timestamp)
-            : Object(std::move(detectorID), timestamp), m_particle_id(particle_id),
+                   double timestamp,
+                   int track_id = -1)
+            : Object(std::move(detectorID), timestamp), m_particle_id(particle_id), m_track_id(track_id),
               m_local_start_point(std::move(local_start_point)), m_local_end_point(std::move(local_end_point)) {}
 
         /**
@@ -53,14 +54,25 @@ namespace corryvreckan {
         ROOT::Math::XYZPoint getLocalStart() const { return m_local_start_point; }
         ROOT::Math::XYZPoint getLocalEnd() const { return m_local_end_point; }
 
+        /**
+         * @brief Get an identifier for the underlying Monte-Carlo track, shared by the MCParticle
+         * instances of the same physical particle on different detectors within one event.
+         * @note Unlike getID() (the PDG particle type, not unique per particle), this is what lets
+         * truth-matching tell "same track on multiple planes" apart from "different tracks of the
+         * same particle type". -1 if unavailable (e.g. written before this field existed).
+         * @return Per-event track identifier, or -1 if not set
+         */
+        int getTrackID() const { return m_track_id; }
+
         void loadHistory() override {};
         void petrifyHistory() override {};
 
         // ROOT I/O class definition - update version number when you change this class!
-        ClassDefOverride(MCParticle, 4);
+        ClassDefOverride(MCParticle, 5);
 
     private:
         int m_particle_id;
+        int m_track_id{-1};
         ROOT::Math::XYZPoint m_local_start_point;
         ROOT::Math::XYZPoint m_local_end_point;
     };

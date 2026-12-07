@@ -26,12 +26,16 @@ ClusteringSpatial::ClusteringSpatial(Configuration& config, std::shared_ptr<Dete
     config_.setDefault<bool>("reject_by_roi", false);
     config_.setDefault<int>("neighbor_radius_row", 1);
     config_.setDefault<int>("neighbor_radius_col", 1);
+    config_.setDefault<int>("max_cluster_size", -1);
+    config_.setDefault<int>("filter_max_clusters", -1);
 
     useTriggerTimestamp = config_.get<bool>("use_trigger_timestamp");
     chargeWeighting = config_.get<bool>("charge_weighting");
     rejectByROI = config_.get<bool>("reject_by_roi");
     neighbor_radius_row_ = config_.get<int>("neighbor_radius_row");
     neighbor_radius_col_ = config_.get<int>("neighbor_radius_col");
+    m_max_cluster_size = config_.get<int>("max_cluster_size");
+    m_filter_max_clusters = config_.get<int>("filter_max_clusters");
 
     // Plotting
     config_.setDefault<int>("output_plots_charge_max", Units::get(50, "ke"));
@@ -45,7 +49,7 @@ void ClusteringSpatial::initialize() {
 
     // Cluster plots
     std::string title = m_detector->getName() + " Cluster size;cluster size;events";
-    clusterSize = new TH1F("clusterSize", title.c_str(), 100, -0.5, 99.5);
+    clusterSize = new TH1F("clusterSize", title.c_str(), 10, -0.5, 10.5);
     title = m_detector->getName() + " Cluster seed charge;cluster seed charge [e];events";
     clusterSeedCharge = new TH1F("clusterSeedCharge", title.c_str(), 256, -0.5, 255.5);
     title = m_detector->getName() + " Cluster Width - Rows;cluster width [rows];events";
@@ -77,12 +81,26 @@ void ClusteringSpatial::initialize() {
     clusterTimes = new TH1F("clusterTimes", title.c_str(), 3e6, 0, 3e9);
     title = m_detector->getName() + " Cluster multiplicity;clusters;events";
     clusterMultiplicity = new TH1F("clusterMultiplicity", title.c_str(), 50, -0.5, 49.5);
+    clusterVsEvent = new TGraph();
+    clusterVsEvent->SetName("clusterVsEvent");
+    clusterVsEvent->SetTitle((m_detector->getName() + " Clusters per event;event;clusters").c_str());
+    clusterVsEvent->SetMarkerStyle(20);
+    clusterVsEvent->SetMarkerSize(0.3);
+
+    clusterVsEventFiltered = new TGraph();
+    clusterVsEventFiltered->SetName("clusterVsEventFiltered");
+    clusterVsEventFiltered->SetTitle((m_detector->getName() + " Clusters per event (filtered);event;clusters").c_str());
+    clusterVsEventFiltered->SetMarkerStyle(20);
+    clusterVsEventFiltered->SetMarkerSize(0.3);
     title = m_detector->getName() + " Cluster Uncertainty x;cluster uncertainty x [um];events";
     clusterUncertaintyX = new TH1F(
         "clusterUncertaintyX", title.c_str(), 100, 0, static_cast<double>(Units::convert(m_detector->getPitch().X(), "um")));
     title = m_detector->getName() + " Cluster Uncertainty y;cluster uncertainty y [um];events";
     clusterUncertaintyY = new TH1F(
         "clusterUncertaintyY", title.c_str(), 100, 0, static_cast<double>(Units::convert(m_detector->getPitch().Y(), "um")));
+
+    // Directory holding the cluster size histograms per cluster multiplicity, filled on demand in run()
+    clusterSizePerMultiplicityDir = getROOTDirectory()->mkdir("clusterSizePerMultiplicity");
 }
 
 StatusCode ClusteringSpatial::run(const std::shared_ptr<Clipboard>& clipboard) {
@@ -209,12 +227,57 @@ StatusCode ClusteringSpatial::run(const std::shared_ptr<Clipboard>& clipboard) {
 
     clusterMultiplicity->Fill(static_cast<double>(deviceClusters.size()));
 
+    // Fill the cluster size distribution for this event's cluster multiplicity,
+    // creating the corresponding histogram on first use.
+    auto multiplicity = static_cast<int>(deviceClusters.size());
+    auto multiplicity_hist = clusterSizePerMultiplicity.find(multiplicity);
+    if(multiplicity_hist == clusterSizePerMultiplicity.end()) {
+        clusterSizePerMultiplicityDir->cd();
+        std::string name = "clusterSize_mult" + std::to_string(multiplicity);
+        std::string mult_title = m_detector->getName() + " Cluster size (multiplicity " + std::to_string(multiplicity) +
+                                  ");cluster size;events";
+        multiplicity_hist =
+            clusterSizePerMultiplicity.emplace(multiplicity, new TH1F(name.c_str(), mult_title.c_str(), 10, -0.5, 10.5))
+                .first;
+        getROOTDirectory()->cd();
+    }
+    for(const auto& cluster : deviceClusters) {
+        multiplicity_hist->second->Fill(static_cast<double>(cluster->size()));
+    }
+
+    clusterVsEvent->SetPoint(m_event_count, static_cast<double>(m_event_count), static_cast<double>(deviceClusters.size()));
+    m_event_count++;
+
+    if(m_filter_max_clusters < 0 || static_cast<int>(deviceClusters.size()) <= m_filter_max_clusters) {
+        clusterVsEventFiltered->SetPoint(m_event_count_filtered, static_cast<double>(m_event_count_filtered), static_cast<double>(deviceClusters.size()));
+        m_event_count_filtered++;
+    }
+
+    // Reject the entire event (all planes sharing the same l1id) if any cluster
+    // exceeds max_cluster_size. StatusCode::DeadTime skips all remaining modules
+    // for this event, including ClusteringSpatial instances on other planes.
+    if(m_max_cluster_size > 0) {
+        for(const auto& cluster : deviceClusters) {
+            if(static_cast<int>(cluster->size()) > m_max_cluster_size) {
+                LOG(DEBUG) << "Cluster size " << cluster->size()
+                           << " > max_cluster_size=" << m_max_cluster_size
+                           << " on " << m_detector->getName() << ", rejecting event";
+                return StatusCode::DeadTime;
+            }
+        }
+    }
+
     clipboard->putData(deviceClusters, m_detector->getName());
     LOG(DEBUG) << "Put " << deviceClusters.size() << " clusters on the clipboard for detector " << m_detector->getName()
                << ". From " << pixels.size() << " pixels";
 
     // Return value telling analysis to keep running
     return StatusCode::Success;
+}
+
+void ClusteringSpatial::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
+    clusterVsEvent->Write();
+    clusterVsEventFiltered->Write();
 }
 
 /*

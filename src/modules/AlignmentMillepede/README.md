@@ -19,6 +19,7 @@ The modules stops if the convergence, i.e. the absolute sum of all corrections o
 is `false`.
 * `iterations`: Number of times the chosen alignment method is to be iterated. Default value is `3`.
 * `dofs`: Degrees of freedom to be aligned. This parameter should be given as vector of six boolean values for the parameters "Translation X", "Translation Y", "Translation Z", "Rotation X", "Rotation Y" and "Rotation Z". The default setting is an alignment of all parameters except for "Translation Z", i.e. `dofs = true, true, false, true, true, true`.
+* `legacy_slope`: If `true`, use the old (incorrect) track slope in the derivatives of Translation Z and of the rotations: the track position at the first plane instead of dx/dz, dy/dz, and no update with the refitted slopes. Only for reproducing earlier results. Defaults to `false`.
 * `residual_cut`: Residual cut to reject a track as an outlier. Default value is `0.05mm`;
 * `residual_cut_init`: Initial residual cut for outlier rejection in the first iteration. This value is applied for the first iteration and replaced by `residual_cut` thereafter. Default value is `0.6mm`.
 * `number_of_stddev`: Cut to reject track candidates based on their Chi2/ndof value. Default value is `0`, i.e. the feature is disabled.

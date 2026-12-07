@@ -15,6 +15,12 @@
 #include "objects/Pixel.hpp"
 #include "objects/Track.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <utility>
+#include <vector>
+
 using namespace corryvreckan;
 
 AnalysisDUT::AnalysisDUT(Configuration& config, std::shared_ptr<Detector> detector)
@@ -33,6 +39,17 @@ AnalysisDUT::AnalysisDUT(Configuration& config, std::shared_ptr<Detector> detect
     config_.setDefault<int>("n_raw_bins", 1000);
     config_.setDefault<double>("raw_histo_range", 1000.0);
     config_.setDefault<ROOT::Math::XYPoint>("inpixel_bin_size", {Units::get(0.5, "um"), Units::get(0.5, "um")});
+    config_.setDefault<bool>("disable_chi2_cut", false);
+    config_.setDefault<int>("n_residual_bins", 4000);
+    config_.setDefault<int>("inpixel_clustersize_bins", 22);
+    config_.setDefault<bool>("boxfit", true);
+    config_.setDefault<double>("boxfit_width", 0.);
+    config_.setDefaultArray<int>("boxfit_regions", {8, 8});
+    config_.setDefault<double>("boxfit_mean_window", Units::get<double>(100, "um"));
+    config_.setDefault<int>("boxfit_min_region_entries", 100);
+    config_.setDefault<double>("boxfit_range_min", Units::get<double>(60, "um"));
+    config_.setDefault<double>("boxfit_range_max", Units::get<double>(150, "um"));
+    config_.setDefault<double>("boxfit_nsigma", 4.);
 
     time_cut_frameedge_ = config_.get<double>("time_cut_frameedge");
     spatial_cut_sensoredge_ = config_.get<double>("spatial_cut_sensoredge");
@@ -44,6 +61,20 @@ AnalysisDUT::AnalysisDUT(Configuration& config, std::shared_ptr<Detector> detect
     correlations_ = config_.get<bool>("correlations");
     n_chargebins_ = config_.get<int>("n_charge_bins");
     charge_histo_range_ = config_.get<double>("charge_histo_range");
+    disable_chi2_cut_ = config_.get<bool>("disable_chi2_cut");
+    n_residual_bins_ = config_.get<int>("n_residual_bins");
+    inpixel_clustersize_bins_ = config_.get<int>("inpixel_clustersize_bins");
+    boxfit_ = config_.get<bool>("boxfit");
+    boxfit_width_ = Units::convert(config_.get<double>("boxfit_width"), "um");
+    boxfit_regions_ = config_.getArray<int>("boxfit_regions");
+    if(boxfit_regions_.size() != 2 || boxfit_regions_[0] < 0 || boxfit_regions_[1] < 0) {
+        throw InvalidValueError(config_, "boxfit_regions", "needs two non-negative numbers (columns, rows); 0 0 = no correction");
+    }
+    boxfit_mean_window_ = Units::convert(config_.get<double>("boxfit_mean_window"), "um");
+    boxfit_min_region_entries_ = config_.get<int>("boxfit_min_region_entries");
+    boxfit_range_min_ = Units::convert(config_.get<double>("boxfit_range_min"), "um");
+    boxfit_range_max_ = Units::convert(config_.get<double>("boxfit_range_max"), "um");
+    boxfit_nsigma_ = config_.get<double>("boxfit_nsigma");
     if(config_.getArray<double>("inpixel_bin_size").size() == 2) {
         inpixelBinSize_ = config_.get<ROOT::Math::XYPoint>("inpixel_bin_size");
     } else {
@@ -63,6 +94,22 @@ AnalysisDUT::AnalysisDUT(Configuration& config, std::shared_ptr<Detector> detect
     } else {
         raw_histo_range_ = config_.get<double>("raw_histo_range");
     }
+
+    if(config_.has("residual_x_range")) {
+        auto arr = config_.getArray<double>("residual_x_range");
+        if(arr.size() != 2 || arr[0] > arr[1]) {
+            throw InvalidValueError(config_, "residual_x_range", "Must be [min, max] with min <= max");
+        }
+        residual_x_range_ = {arr[0], arr[1]};
+    }
+    if(config_.has("residual_y_range")) {
+        auto arr = config_.getArray<double>("residual_y_range");
+        if(arr.size() != 2 || arr[0] > arr[1]) {
+            throw InvalidValueError(config_, "residual_y_range", "Must be [min, max] with min <= max");
+        }
+        residual_y_range_ = {arr[0], arr[1]};
+    }
+    residual_cut_enabled_ = residual_x_range_.has_value() || residual_y_range_.has_value();
 }
 
 void AnalysisDUT::initialize() {
@@ -275,6 +322,26 @@ void AnalysisDUT::initialize() {
                             m_detector->nPixels().Y(),
                             -0.5,
                             m_detector->nPixels().Y() - 0.5);
+    if(residual_cut_enabled_) {
+        hClusterMapAssoc_residualCut =
+            new TH2F("clusterMapAssoc_residualCut",
+                     "Map of associated clusters within residual cut; cluster col; cluster row",
+                     m_detector->nPixels().X(),
+                     -0.5,
+                     m_detector->nPixels().X() - 0.5,
+                     m_detector->nPixels().Y(),
+                     -0.5,
+                     m_detector->nPixels().Y() - 0.5);
+        hHitMapAssoc_residualCut = new TH2F("hitMapAssoc_residualCut",
+                                            "Hit map of pixels from associated clusters within residual cut; hit column; hit row",
+                                            m_detector->nPixels().X(),
+                                            -0.5,
+                                            m_detector->nPixels().X() - 0.5,
+                                            m_detector->nPixels().Y(),
+                                            -0.5,
+                                            m_detector->nPixels().Y() - 0.5);
+    }
+
     hPixelRawValueAssoc = new TH1F("pixelRawValueAssoc",
                                    "Charge distribution of pixels from associated clusters;pixel raw value;# entries",
                                    n_chargebins_,
@@ -397,6 +464,23 @@ void AnalysisDUT::initialize() {
     title = "Mean cluster size map;" + mod_axes + "<pixels/cluster>";
     npxvsxmym = new TProfile2D(
         "npxvsxmym", title.c_str(), nbins_x, -pitch_x / 2., pitch_x / 2., nbins_y, -pitch_y / 2., pitch_y / 2., 0, 4.5);
+
+    // Full cluster-size distribution per in-pixel bin. Resolution is independent from the other in-pixel
+    // maps above (inpixel_clustersize_bins, default 22x22) so this stays a manageable size regardless of
+    // how fine inpixel_bin_size is set. Z-axis binning matches clusterSizeAssoc (30 bins, -0.5 to 29.5) so
+    // the two can be compared directly. Slice out a single bin's distribution with ProjectionZ(...).
+    title = "Cluster size distribution vs in-pixel position;" + mod_axes + "cluster size";
+    clusterSizeDistvsxmym = new TH3F("clusterSizeDistvsxmym",
+                                     title.c_str(),
+                                     inpixel_clustersize_bins_,
+                                     -pitch_x / 2.,
+                                     pitch_x / 2.,
+                                     inpixel_clustersize_bins_,
+                                     -pitch_y / 2.,
+                                     pitch_y / 2.,
+                                     30,
+                                     -0.5,
+                                     29.5);
 
     title = "1-pixel cluster map;" + mod_axes + "clusters";
     npx1vsxmym =
@@ -723,7 +807,7 @@ StatusCode AnalysisDUT::run(const std::shared_ptr<Clipboard>& clipboard) {
         LOG(DEBUG) << "Looking at next track";
 
         // Cut on the chi2/ndof
-        if(track->getChi2ndof() > chi2_ndof_cut_) {
+        if(!disable_chi2_cut_ && !(track->getChi2ndof() < chi2_ndof_cut_)) {
             LOG(DEBUG) << " - track discarded due to Chi2/ndof";
             hCutHisto->Fill(ETrackSelection::kHighChi2Ndf);
             num_tracks_++;
@@ -732,7 +816,7 @@ StatusCode AnalysisDUT::run(const std::shared_ptr<Clipboard>& clipboard) {
 
         // Create track-to-track plot
         for(auto& track2 : tracks) {
-            if((track == track2) || (track2->getChi2ndof() > chi2_ndof_cut_)) {
+            if((track == track2) || (!disable_chi2_cut_ && track2->getChi2ndof() > chi2_ndof_cut_)) {
                 continue;
             }
             auto inter1 = m_detector->globalToLocal(m_detector->getIntercept(track.get()));
@@ -833,6 +917,24 @@ StatusCode AnalysisDUT::run(const std::shared_ptr<Clipboard>& clipboard) {
                 sqrt(local_x_absdistance * local_x_absdistance + local_y_absdistance * local_y_absdistance);
             double local_pos_diff_um = local_pos_diff * 1000.;
 
+            if(residual_cut_enabled_) {
+                bool in_residual_range = true;
+                if(residual_x_range_) {
+                    in_residual_range &= (local_x_distance >= residual_x_range_->first &&
+                                          local_x_distance <= residual_x_range_->second);
+                }
+                if(residual_y_range_) {
+                    in_residual_range &= (local_y_distance >= residual_y_range_->first &&
+                                          local_y_distance <= residual_y_range_->second);
+                }
+                if(in_residual_range) {
+                    hClusterMapAssoc_residualCut->Fill(assoc_cluster->column(), assoc_cluster->row());
+                    for(auto& pixel : assoc_cluster->pixels()) {
+                        hHitMapAssoc_residualCut->Fill(pixel->column(), pixel->row());
+                    }
+                }
+            }
+
             resX_vs_col->Fill(assoc_cluster->column(), local_x_distance_um);
             resY_vs_col->Fill(assoc_cluster->column(), local_y_distance_um);
             resX_vs_row->Fill(assoc_cluster->row(), local_x_distance_um);
@@ -883,6 +985,29 @@ StatusCode AnalysisDUT::run(const std::shared_ptr<Clipboard>& clipboard) {
 
             residualsX_global->Fill(global_x_distance_um);
             residualsY_global->Fill(global_y_distance_um);
+
+            if(boxfit_) {
+                // earliest ("fastest") pixel of the cluster; getEarliestPixel() keeps the first one on a tie
+                const Pixel* fast = assoc_cluster->getEarliestPixel();
+                bool tie = false;
+                for(const auto* px : assoc_cluster->pixels()) {
+                    if(px != fast && px->timestamp() == fast->timestamp()) {
+                        tie = true;
+                        break;
+                    }
+                }
+                auto fast_global = m_detector->localToGlobal(m_detector->getLocalPosition(fast->column(), fast->row()));
+                BoxFitEntry be{};
+                be.rx_fast = static_cast<float>((global_lintercept.X() - fast_global.X()) * 1000.);
+                be.ry_fast = static_cast<float>((global_lintercept.Y() - fast_global.Y()) * 1000.);
+                be.rx_centre = static_cast<float>(global_x_distance_um);
+                be.ry_centre = static_cast<float>(global_y_distance_um);
+                be.col = fast->column();
+                be.row = fast->row();
+                be.size = static_cast<int>(assoc_cluster->size());
+                be.tie = tie;
+                boxfit_entries_.push_back(be);
+            }
             residualsPos_global->Fill(global_pos_diff_um);
             residualsPosVsresidualsTime_global->Fill(time_distance, global_pos_diff_um);
 
@@ -957,6 +1082,8 @@ StatusCode AnalysisDUT::run(const std::shared_ptr<Clipboard>& clipboard) {
 
             // mean cluster size
             npxvsxmym->Fill(xmod_um, ymod_um, static_cast<double>(assoc_cluster->size()));
+            // full cluster-size distribution per in-pixel bin
+            clusterSizeDistvsxmym->Fill(xmod_um, ymod_um, static_cast<double>(assoc_cluster->size()));
             if(assoc_cluster->size() == 1) {
                 npx1vsxmym->Fill(xmod_um, ymod_um);
                 qvsxmym_1px->Fill(xmod_um, ymod_um, cluster_charge);
@@ -999,6 +1126,126 @@ void AnalysisDUT::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
     }
     htimeDelay_trackPos_TProfile->Write();
     htimeRes_trackPos_TProfile->Write();
+
+    foldClusterSizeDistBySymmetry();
+    if(boxfit_) {
+        boxFitFinalize();
+    }
+}
+
+void AnalysisDUT::foldClusterSizeDistBySymmetry() {
+    auto pitch_x_mm = m_detector->getPitch().X();
+    auto pitch_y_mm = m_detector->getPitch().Y();
+    if(pitch_x_mm <= 0. || pitch_y_mm <= 0.) {
+        return;
+    }
+
+    // The diagonal reflections of the D4 symmetry group only make physical sense for square
+    // pixels -- for a rectangular pixel, "rotating 45 degrees" does not map the sensor onto
+    // itself, so folding across the diagonals would merge physically different situations.
+    double rel_diff = std::fabs(pitch_x_mm - pitch_y_mm) / std::max(pitch_x_mm, pitch_y_mm);
+    if(rel_diff > 0.001) {
+        LOG(WARNING) << "Skipping in-pixel cluster-size symmetry folding for " << m_detector->getName()
+                     << ": pixel pitch is not square (pitch_x=" << Units::display(pitch_x_mm, "um")
+                     << ", pitch_y=" << Units::display(pitch_y_mm, "um")
+                     << ") -- the 8-fold diagonal symmetry only applies to square pixels.";
+        return;
+    }
+
+    const int nbins_x = clusterSizeDistvsxmym->GetNbinsX();
+    const int nbins_y = clusterSizeDistvsxmym->GetNbinsY();
+    const int nbins_z = clusterSizeDistvsxmym->GetNbinsZ();
+    auto* xaxis = clusterSizeDistvsxmym->GetXaxis();
+    auto* yaxis = clusterSizeDistvsxmym->GetYaxis();
+    auto* zaxis = clusterSizeDistvsxmym->GetZaxis();
+
+    TDirectory* directory = getROOTDirectory();
+    TDirectory* fold_dir = directory->mkdir("clusterSizeDistFolded");
+    if(fold_dir == nullptr) {
+        throw RuntimeError("Cannot create clusterSizeDistFolded directory for module " + this->getUniqueName());
+    }
+    fold_dir->cd();
+
+    // Flat (ix,iy) -> linear index helper, and its inverse.
+    auto binIndex = [nbins_x](int ix, int iy) { return (iy - 1) * nbins_x + (ix - 1); };
+    // FindBin(x) lands in the overflow bin whenever x sits exactly on the axis's outer edge
+    // (which happens right at the pixel edge/corner for some of the 8 symmetry images below) --
+    // clamp back into the valid range instead.
+    auto clampBin = [](int bin, int n) { return std::min(std::max(bin, 1), n); };
+
+    // Cache every bin's cluster-size distribution up front so orbits can be summed by simple
+    // vector lookups instead of repeated 3D GetBinContent() index arithmetic.
+    std::vector<std::vector<double>> content(static_cast<size_t>(nbins_x) * static_cast<size_t>(nbins_y));
+    for(int ix = 1; ix <= nbins_x; ++ix) {
+        for(int iy = 1; iy <= nbins_y; ++iy) {
+            std::vector<double> z(static_cast<size_t>(nbins_z), 0.0);
+            for(int iz = 1; iz <= nbins_z; ++iz) {
+                z[static_cast<size_t>(iz - 1)] = clusterSizeDistvsxmym->GetBinContent(ix, iy, iz);
+            }
+            content[static_cast<size_t>(binIndex(ix, iy))] = std::move(z);
+        }
+    }
+
+    std::vector<bool> written(static_cast<size_t>(nbins_x) * static_cast<size_t>(nbins_y), false);
+
+    for(int ix = 1; ix <= nbins_x; ++ix) {
+        for(int iy = 1; iy <= nbins_y; ++iy) {
+            if(written[static_cast<size_t>(binIndex(ix, iy))]) {
+                continue; // already written as part of a previously processed orbit
+            }
+
+            double x = xaxis->GetBinCenter(ix);
+            double y = yaxis->GetBinCenter(iy);
+
+            // The 8 elements of the square's symmetry group (D4), applied to this bin's center:
+            // identity, the 3 non-trivial rotations, and the 4 reflections (across the two
+            // midlines and the two diagonals). Degenerate images (e.g. a bin on a diagonal, where
+            // swapping x and y returns the same point) collapse the orbit from 8 down to 4.
+            const std::vector<std::pair<double, double>> images = {
+                {x, y}, {-x, y}, {x, -y}, {-x, -y}, {y, x}, {-y, x}, {y, -x}, {-y, -x}};
+
+            std::set<int> orbit;
+            for(const auto& p : images) {
+                int bx = clampBin(xaxis->FindBin(p.first), nbins_x);
+                int by = clampBin(yaxis->FindBin(p.second), nbins_y);
+                orbit.insert(binIndex(bx, by));
+            }
+
+            std::vector<double> summed(static_cast<size_t>(nbins_z), 0.0);
+            for(int idx : orbit) {
+                const auto& z = content[static_cast<size_t>(idx)];
+                for(int iz = 0; iz < nbins_z; ++iz) {
+                    summed[static_cast<size_t>(iz)] += z[static_cast<size_t>(iz)];
+                }
+            }
+
+            // SetBinContent() does not touch fEntries (that counter is only ever updated by
+            // Fill()), so the stats box would otherwise show a meaningless entry count -- set it
+            // explicitly to the real total so it matches the drawn distribution.
+            double total_entries = 0.0;
+            for(double v : summed) {
+                total_entries += v;
+            }
+
+            for(int idx : orbit) {
+                int jx = idx % nbins_x + 1;
+                int jy = idx / nbins_x + 1;
+                auto* h = new TH1F(Form("clusterSizeDist_ix%02d_iy%02d", jx, jy),
+                                   "Symmetry-folded cluster size distribution (D4-equivalent in-pixel bins "
+                                   "merged);cluster size;# entries (folded)",
+                                   nbins_z,
+                                   zaxis->GetXmin(),
+                                   zaxis->GetXmax());
+                for(int iz = 1; iz <= nbins_z; ++iz) {
+                    h->SetBinContent(iz, summed[static_cast<size_t>(iz - 1)]);
+                }
+                h->SetEntries(total_entries);
+                written[static_cast<size_t>(idx)] = true;
+            }
+        }
+    }
+
+    directory->cd();
 }
 
 void AnalysisDUT::createGlobalResidualPlots() {
@@ -1072,9 +1319,9 @@ void AnalysisDUT::createLocalResidualPlots() {
     local_directory->cd();
 
     residualsX_local =
-        new TH1F("residualsX", "Residual in local X;x_{track}-x_{hit}  [#mum];# entries", 4000, -500.5, 499.5);
+        new TH1F("residualsX", "Residual in local X;x_{track}-x_{hit}  [#mum];# entries", 1100, -500.5, 499.5);
     residualsY_local =
-        new TH1F("residualsY", "Residual in local Y;y_{track}-y_{hit}  [#mum];# entries", 4000, -500.5, 499.5);
+        new TH1F("residualsY", "Residual in local Y;y_{track}-y_{hit}  [#mum];# entries", 1100, -500.5, 499.5);
     residualsRVsTime_local =
         new TProfile("residualsRVsTime",
                      "sqrt(#Deltax^{2}+#Deltay^{2}) vs time; time [ns]; sqrt(#Deltax^{2}+#Deltay^{2}) [mm]",
@@ -1131,5 +1378,212 @@ void AnalysisDUT::createLocalResidualPlots() {
     profile_dX_Y_local =
         new TProfile("profile_dX_Y", title.c_str(), m_detector->nPixels().y(), -0.5, m_detector->nPixels().y() - 0.5);
 
+    directory->cd();
+}
+
+namespace {
+    // step function of width p[3] convolved with a Gaussian of sigma p[2]: height p[0], centre p[1], constant p[4]
+    double boxGauss(const double* x, const double* p) {
+        const double s = std::fabs(p[2]) + 1e-6;
+        return p[4] + p[0] / 2. *
+                          (std::erf((x[0] - p[1] + p[3] / 2.) / (std::sqrt(2.) * s)) -
+                           std::erf((x[0] - p[1] - p[3] / 2.) / (std::sqrt(2.) * s)));
+    }
+} // namespace
+
+void AnalysisDUT::boxFitFinalize() {
+    TDirectory* directory = getROOTDirectory();
+    TDirectory* bdir = directory->mkdir("boxfit");
+    if(bdir == nullptr) {
+        throw RuntimeError("Cannot create or access boxfit ROOT directory for module " + this->getUniqueName());
+    }
+    bdir->cd();
+
+    const auto pitch = m_detector->getPitch();
+    const auto npix = m_detector->nPixels();
+    const int nrc = boxfit_regions_[0], nrr = boxfit_regions_[1];
+    const bool correct = (nrc > 0 && nrr > 0);
+    auto region = [&](const BoxFitEntry& e) {
+        int ic = std::clamp(e.col * nrc / std::max(npix.X(), 1), 0, nrc - 1);
+        int ir = std::clamp(e.row * nrr / std::max(npix.Y(), 1), 0, nrr - 1);
+        return ic * nrr + ir;
+    };
+
+    // tie bookkeeping (clusters with more than one pixel)
+    auto* hTie = new TH1D("earliest_pixel_tie",
+                          "Earliest pixel of the cluster shared with another pixel (cluster size > 1);;# clusters",
+                          2,
+                          -0.5,
+                          1.5);
+    hTie->GetXaxis()->SetBinLabel(1, "unique");
+    hTie->GetXaxis()->SetBinLabel(2, "tie");
+    for(const auto& e : boxfit_entries_) {
+        if(e.size > 1) {
+            hTie->Fill(e.tie ? 1. : 0.);
+        }
+    }
+    hTie->Write();
+
+    struct Variant {
+        std::string name, title;
+        std::function<bool(const BoxFitEntry&)> sel;
+        bool fast;
+    };
+    std::vector<Variant> variants = {
+        {"fastest_all", "earliest pixel, all cluster sizes", [](const BoxFitEntry&) { return true; }, true},
+        {"fastest_notie", "earliest pixel, all sizes, no tie", [](const BoxFitEntry& e) { return !e.tie; }, true},
+        {"fastest_size1", "earliest pixel, size 1", [](const BoxFitEntry& e) { return e.size == 1; }, true},
+        {"fastest_size2", "earliest pixel, size 2", [](const BoxFitEntry& e) { return e.size == 2; }, true},
+        {"fastest_size3", "earliest pixel, size 3", [](const BoxFitEntry& e) { return e.size == 3; }, true},
+        {"fastest_size4plus", "earliest pixel, size >= 4", [](const BoxFitEntry& e) { return e.size >= 4; }, true},
+        {"centre_size1", "cluster centre, size 1", [](const BoxFitEntry& e) { return e.size == 1; }, false},
+    };
+
+    // results tree
+    auto* tree = new TTree("results", "box (x) Gauss fit results (um)");
+    std::string t_variant;
+    char t_axis[2] = "x";
+    int t_corrected = 0, t_ndf = 0, t_wfixed = 0;
+    double t_n = 0, t_A = 0, t_mu = 0, t_s = 0, t_ds = 0, t_w = 0, t_dw = 0, t_B = 0, t_chi2 = 0, t_range = 0, t_corr_sw = 0;
+    tree->Branch("variant", &t_variant);
+    tree->Branch("axis", t_axis, "axis/C");
+    tree->Branch("corrected", &t_corrected);
+    tree->Branch("w_fixed", &t_wfixed);
+    tree->Branch("entries", &t_n);
+    tree->Branch("A", &t_A);
+    tree->Branch("mu", &t_mu);
+    tree->Branch("s", &t_s);
+    tree->Branch("ds", &t_ds);
+    tree->Branch("w", &t_w);
+    tree->Branch("dw", &t_dw);
+    tree->Branch("B", &t_B);
+    tree->Branch("chi2", &t_chi2);
+    tree->Branch("ndf", &t_ndf);
+    tree->Branch("range", &t_range);
+    tree->Branch("corr_sw", &t_corr_sw);
+
+    LOG(STATUS) << "Box (x) Gauss fits of the DUT residuals [um] (w " << (boxfit_width_ > 0 ? "fixed" : "free") << "):";
+    for(const auto& v : variants) {
+        TDirectory* vdir = bdir->mkdir(v.name.c_str());
+        vdir->cd();
+        for(int ax = 0; ax < 2; ++ax) {
+            const char* an = ax == 0 ? "x" : "y";
+            auto res = [&](const BoxFitEntry& e) {
+                return static_cast<double>(v.fast ? (ax == 0 ? e.rx_fast : e.ry_fast) : (ax == 0 ? e.rx_centre : e.ry_centre));
+            };
+            // mean residual per chip region (within +-window around 0)
+            std::vector<double> sum(static_cast<size_t>(std::max(nrc * nrr, 1)), 0.), cnt(sum.size(), 0.);
+            double gsum = 0, gcnt = 0;
+            for(const auto& e : boxfit_entries_) {
+                if(!v.sel(e)) {
+                    continue;
+                }
+                double r = res(e);
+                if(std::fabs(r) < boxfit_mean_window_) {
+                    gsum += r;
+                    gcnt += 1;
+                    if(correct) {
+                        sum[static_cast<size_t>(region(e))] += r;
+                        cnt[static_cast<size_t>(region(e))] += 1;
+                    }
+                }
+            }
+            const double gmean = gcnt > 0 ? gsum / gcnt : 0.;
+            TH2D* hMean = nullptr;
+            if(correct) {
+                hMean = new TH2D((std::string("region_mean_") + an).c_str(),
+                                 (std::string("mean residual ") + an + " per region (|r| < window) [um];column;row").c_str(),
+                                 nrc,
+                                 -0.5,
+                                 npix.X() - 0.5,
+                                 nrr,
+                                 -0.5,
+                                 npix.Y() - 0.5);
+                for(int ic = 0; ic < nrc; ++ic) {
+                    for(int ir = 0; ir < nrr; ++ir) {
+                        auto k = static_cast<size_t>(ic * nrr + ir);
+                        if(cnt[k] >= boxfit_min_region_entries_) {
+                            hMean->SetBinContent(ic + 1, ir + 1, sum[k] / cnt[k]);
+                        }
+                    }
+                }
+                hMean->Write();
+            }
+            for(int corr = 0; corr < (correct ? 2 : 1); ++corr) {
+                std::string hn = std::string("residual_") + an + (corr ? "_corrected" : "");
+                auto* h = new TH1D(hn.c_str(),
+                                   (v.title + (corr ? ", region mean subtracted" : "") + ";" + an +
+                                    "_{track} - " + an + "_{DUT} [#mum];# entries / 1 #mum")
+                                       .c_str(),
+                                   1000,
+                                   -500,
+                                   500);
+                for(const auto& e : boxfit_entries_) {
+                    if(!v.sel(e)) {
+                        continue;
+                    }
+                    double r = res(e);
+                    if(corr) {
+                        auto k = static_cast<size_t>(region(e));
+                        // region mean if enough entries, else the overall mean
+                        r -= (cnt[k] >= boxfit_min_region_entries_ ? sum[k] / cnt[k] : gmean) - gmean;
+                    }
+                    h->Fill(r);
+                }
+                t_variant = v.name;
+                t_axis[0] = an[0];
+                t_corrected = corr;
+                t_wfixed = boxfit_width_ > 0 ? 1 : 0;
+                t_n = h->GetEntries();
+                if(h->GetEntries() < 100) {
+                    h->Write();
+                    continue;
+                }
+                // fit: range |r - mu| < clamp(w/2 + nsigma s, range_min, range_max), iterated (as hat_common.fit)
+                const double p0 = ax == 0 ? Units::convert(pitch.X(), "um") : Units::convert(pitch.Y(), "um");
+                double mu = 0, prob = 0.5;
+                h->GetQuantiles(1, &mu, &prob);
+                double s = 6., w = boxfit_width_ > 0 ? boxfit_width_ : p0, R = boxfit_range_min_;
+                auto* f = new TF1(("boxgauss_" + hn).c_str(), boxGauss, -500, 500, 5);
+                f->SetParNames("A", "mu", "s", "w", "B");
+                f->SetNpx(2000);
+                TFitResultPtr fr;
+                for(int it = 0; it < 4; ++it) {
+                    R = std::clamp(w / 2. + boxfit_nsigma_ * s, boxfit_range_min_, boxfit_range_max_);
+                    f->SetRange(mu - R, mu + R);
+                    f->SetParameters(h->GetMaximum(), mu, s, w, 0.);
+                    if(boxfit_width_ > 0) {
+                        f->FixParameter(3, boxfit_width_);
+                    }
+                    fr = h->Fit(f, "QSRN");
+                    mu = f->GetParameter(1);
+                    s = std::fabs(f->GetParameter(2));
+                    w = f->GetParameter(3);
+                }
+                fr = h->Fit(f, "QSR+");
+                const double chi2 = f->GetChisquare();
+                const int ndf = f->GetNDF();
+                const double scale = ndf > 0 ? std::sqrt(std::max(1., chi2 / ndf)) : 1.;
+                t_A = f->GetParameter(0);
+                t_mu = f->GetParameter(1);
+                t_s = std::fabs(f->GetParameter(2));
+                t_ds = f->GetParError(2) * scale;
+                t_w = f->GetParameter(3);
+                t_dw = boxfit_width_ > 0 ? 0. : f->GetParError(3) * scale;
+                t_B = f->GetParameter(4);
+                t_chi2 = chi2;
+                t_ndf = ndf;
+                t_range = R;
+                t_corr_sw = (boxfit_width_ > 0 || !fr.Get() || fr->Status() != 0) ? 0. : fr->Correlation(2, 3);
+                tree->Fill();
+                h->Write();
+                LOG(STATUS) << "  " << v.name << " " << an << (corr ? " corrected" : "          ") << "  N " << t_n
+                            << "  s " << t_s << " +- " << t_ds << "  w " << t_w << " +- " << t_dw << "  mu " << t_mu
+                            << "  chi2/ndf " << chi2 << "/" << ndf;
+            }
+        }
+    }
+    bdir->cd();
+    tree->Write();
     directory->cd();
 }

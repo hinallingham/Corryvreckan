@@ -66,7 +66,47 @@ void PixelDetector::build_axes(const Configuration& config) {
     }
 
     // region of interest:
-    m_roi = config.getMatrix<int>("roi", std::vector<std::vector<int>>());
+    if(config.has("roi")) {
+        std::string raw = config.get<std::string>("roi");
+        raw.erase(std::remove_if(raw.begin(), raw.end(), ::isspace), raw.end());
+        if(raw.find("[[[") != std::string::npos) {
+            // Multi-ROI format: [[[c,r],...],[[c,r],...]]
+            // Strip outer brackets, then split polygons at depth-0 commas
+            std::string inner = raw.substr(1, raw.size() - 2);
+            std::vector<std::string> poly_strs;
+            int depth = 0;
+            std::string cur;
+            for(char c : inner) {
+                if(c == '[') depth++;
+                else if(c == ']') depth--;
+                if(c == ',' && depth == 0) { poly_strs.push_back(cur); cur.clear(); }
+                else cur += c;
+            }
+            if(!cur.empty()) poly_strs.push_back(cur);
+            for(auto& poly_str : poly_strs) {
+                std::vector<std::vector<int>> polygon;
+                std::string poly_inner = poly_str.substr(1, poly_str.size() - 2);
+                std::vector<std::string> vtx_strs;
+                depth = 0; cur.clear();
+                for(char c : poly_inner) {
+                    if(c == '[') depth++;
+                    else if(c == ']') depth--;
+                    if(c == ',' && depth == 0) { vtx_strs.push_back(cur); cur.clear(); }
+                    else cur += c;
+                }
+                if(!cur.empty()) vtx_strs.push_back(cur);
+                for(auto& v : vtx_strs) {
+                    std::string vi = v.substr(1, v.size() - 2);
+                    auto pos = vi.find(',');
+                    polygon.push_back({std::stoi(vi.substr(0, pos)), std::stoi(vi.substr(pos + 1))});
+                }
+                m_roi.push_back(polygon);
+            }
+        } else {
+            // Legacy single-ROI format: [[c,r],...]
+            m_roi.push_back(config.getMatrix<int>("roi"));
+        }
+    }
 
     if(config.has("mask_file")) {
         auto mask_file = config.getPath("mask_file", true);
@@ -155,7 +195,20 @@ void PixelDetector::configure_detector(Configuration& config) const {
     }
 
     // Region-of-interest:
-    config.setMatrix("roi", m_roi);
+    if(!m_roi.empty()) {
+        std::string roi_str = "[";
+        for(const auto& polygon : m_roi) {
+            roi_str += "[";
+            for(const auto& vertex : polygon) {
+                roi_str += "[" + std::to_string(vertex[0]) + "," + std::to_string(vertex[1]) + "],";
+            }
+            roi_str.pop_back();
+            roi_str += "],";
+        }
+        roi_str.pop_back();
+        roi_str += "]";
+        config.set("roi", roi_str);
+    }
 }
 
 void PixelDetector::configure_pos_and_orientation(Configuration& config) const {
@@ -258,34 +311,33 @@ ROOT::Math::XYVector PixelDetector::inPixel(const PositionVector3D<Cartesian3D<d
 
 // Check if track position is within ROI:
 bool PixelDetector::isWithinROI(const Track* track) const {
-
-    // Empty region of interest:
     if(m_roi.empty()) {
         return true;
     }
-
-    // Check that track is within region of interest using winding number algorithm
     auto localIntercept = this->getLocalIntercept(track);
     auto coordinates = std::make_pair(this->getColumn(localIntercept), this->getRow(localIntercept));
-    if(winding_number(coordinates, m_roi) != 0) {
-        return true;
+    for(const auto& polygon : m_roi) {
+        if(winding_number(coordinates, polygon) != 0) {
+            return true;
+        }
     }
-
-    // Outside ROI:
     return false;
 }
 
 // Check if cluster is within ROI and/or touches ROI border:
 bool PixelDetector::isWithinROI(Cluster* cluster) const {
-
-    // Empty region of interest:
     if(m_roi.empty()) {
         return true;
     }
-
-    // Loop over all pixels of the cluster
     for(auto& pixel : cluster->pixels()) {
-        if(winding_number(pixel->coordinates(), m_roi) == 0) {
+        bool in_any = false;
+        for(const auto& polygon : m_roi) {
+            if(winding_number(pixel->coordinates(), polygon) != 0) {
+                in_any = true;
+                break;
+            }
+        }
+        if(!in_any) {
             return false;
         }
     }
@@ -297,8 +349,12 @@ bool PixelDetector::isWithinROI(const int col, const int row) const {
     if(m_roi.empty()) {
         return true;
     }
-
-    return (winding_number(std::make_pair(col, row), m_roi) != 0);
+    for(const auto& polygon : m_roi) {
+        if(winding_number(std::make_pair(col, row), polygon) != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 XYVector PixelDetector::getSize() const { return XYVector(m_pitch.X() * m_nPixels.X(), m_pitch.Y() * m_nPixels.Y()); }

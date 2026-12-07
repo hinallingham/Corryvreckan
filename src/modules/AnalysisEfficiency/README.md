@@ -32,6 +32,10 @@ More information can be found in the ROOT `TEfficiency` class reference, section
 * `fake_rate_histo_range`: Specifies the maximum x-axis value for fake rate histograms. Defaults to `25`.
 * `n_charge_bins`: Number of bins for pixel and cluster charge distributions. Defaults to `1000`.
 * `charge_histo_range`: Maximum value for pixel and cluster charge distributions. Defaults to `1000`.
+* `calculate_accidental_rate`: Enables the accidental association rate (`f_acc`) estimate described below. Defaults to `false`; none of the `accidental_*` parameters below are read unless this is `true`.
+* `accidental_shift`: List of `[dx, dy]` shift vectors (e.g. `[[2mm,0mm],[-2mm,0mm],[0mm,2mm],[0mm,-2mm]]`), only used if `calculate_accidental_rate = true`. No default: an unset shift (or a `[0,0]` shift) would place the "accidental" window on top of the real track intercept and silently report the real association rate instead of `f_acc`. Using several directions makes the spread between them available as an estimate of the systematic uncertainty caused by a non-uniform beam profile.
+* `accidental_window_n_sigma`: List of window half-widths, in units of the detector's spatial resolution (`n` in `n`x`sigma`), only used if `calculate_accidental_rate = true`. Defaults to `[3.0]`. To reproduce the exact same window used for the real association (e.g. for a `spatial_cut_rel = 6.0` in `[DUTAssociation]`), list `6.0` here; to scan the window width, list several values, e.g. `[3,4,5,6,7,8,9,10]`.
+* `time_cut_rel`/`time_cut_abs`/`time_cut_mean`/`elliptic_cut`: Timing and shape of the accidental-rate search window, only used if `calculate_accidental_rate = true`. Same parameter names and defaults as in `[DUTAssociation]` (`time_cut_rel = 3.0` if neither is given, `elliptic_cut = true`) so the values used for the real association can be copied verbatim into this module's configuration section.
 
 ### Plots produced
 
@@ -61,10 +65,28 @@ For the DUT, the following plots are produced:
   * Value of total efficiency as `TEfficiency` including (asymmetric) error bars (total and restricted to in-pixel ROI)
   * Efficiency as function of column and row, and vs. time
 
+* Accidental association rate plots (if `calculate_accidental_rate = true`, in subdirectory `accidental_rate`):
+  * `fAccVsWindow_dir<i>`: `f_acc` vs. window width (in sigma), one `TGraphAsymmErrors` per configured shift direction, with Clopper-Pearson error bars.
+  * `fAccVsWindow_average`: `f_acc` vs. window width, averaged over all shift directions; the error bar is the standard deviation across directions (systematic spread due to non-uniform occupancy).
+  * `epsilonCorrVsWindow`: the accidental-corrected efficiency `epsilon_corr = (epsilon_raw - f_acc) / (1 - f_acc)` vs. window width, using the fixed total efficiency reported above as `epsilon_raw` and the averaged `f_acc` for each window width. Plotting this against window width shows whether the raw efficiency's rise at large windows is explained by accidental associations (the corrected curve should plateau).
+  * `nAccidentalVsWindow`: estimated number of tracks that were truly inefficient but counted as matched because the search window happened to catch an unrelated cluster, `f_acc x (1 - epsilon_corr) x total_tracks`, vs. window width. This is a statistical expectation value derived from `f_acc` and `epsilon_corr`, not a per-track tag — individual accidentally-matched tracks cannot be identified from `f_acc` alone.
+  * `hAccidentalClusterDistance_dir<i>`: 2D distance between the shifted intercept and every DUT cluster found within the largest configured window, one histogram per shift direction. A flat distribution confirms genuinely accidental (uncorrelated) clusters; a peak indicates the shift is too small and residual correlation with the real track leaks into the estimate.
+
+  `f_acc(n)`, `epsilon_corr(n)` and the estimated accidental-matched track count are also printed to the log at the `STATUS` level for every configured window width.
 
 ### Usage
 ```toml
 [AnalysisEfficiency]
 chi2ndof_cut = 5
+```
+
+To scan the accidental association rate `f_acc` and the resulting corrected efficiency over a range of window widths in a single run:
+```toml
+[AnalysisEfficiency]
+calculate_accidental_rate = true
+accidental_shift = [[2mm,0mm],[-2mm,0mm],[0mm,2mm],[0mm,-2mm]]
+accidental_window_n_sigma = [3,4,5,6,7,8,9,10]
+time_cut_rel = 3.0
+elliptic_cut = true
 ```
 [@root-tefficiency-class-ref]: https://root.cern.ch/doc/master/classTEfficiency.html#ae80c3189bac22b7ad15f57a1476ef75b

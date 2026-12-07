@@ -35,6 +35,7 @@ Their width is defined as the maximum extent in column/row direction, i.e. a clu
 For each detector the following plots are produced:
 
 * Histograms for cluster size, seed charge, width (columns/X and rows/Y)
+* 2D map of cluster width, columns/X vs rows/Y
 * Cluster charge histogram for all clusters as well as 1-px, 2-px, 3-px clusters
 * 2D cluster positions in global coordinates
 * Cluster times

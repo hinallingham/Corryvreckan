@@ -15,6 +15,7 @@
 #include <TCanvas.h>
 #include <TH1F.h>
 #include <TH2F.h>
+#include <TProfile.h>
 #include <TProfile2D.h>
 #include <iostream>
 #include "core/module/Module.hpp"
@@ -34,6 +35,7 @@ namespace corryvreckan {
         // Functions
         void initialize() override;
         StatusCode run(const std::shared_ptr<Clipboard>& clipboard) override;
+        void finalize(const std::shared_ptr<ReadonlyClipboard>&) override;
 
     private:
         std::shared_ptr<Detector> m_detector;
@@ -46,6 +48,7 @@ namespace corryvreckan {
         TH1F* clusterSeedCharge;
         TH1F* clusterWidthRow;
         TH1F* clusterWidthColumn;
+        TH2F* clusterWidthColRow;
         TH1F* clusterCharge;
         TH1F* clusterCharge_1px;
         TH1F* clusterCharge_2px;
@@ -71,6 +74,12 @@ namespace corryvreckan {
         bool charge_weighting_;
         bool use_earliest_pixel_;
         bool reject_by_ROI_;
+        int m_max_clusters_filter{-1};
+        int m_max_events{200000};
+        int m_event_count{0};
+
+        TH1F* hClustersPerEventTrend;
+        TH1F* hClustersPerEventTrendFiltered;
     };
 } // namespace corryvreckan
 #endif // CLUSTERING4D_H

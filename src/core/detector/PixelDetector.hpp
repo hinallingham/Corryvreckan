@@ -212,7 +212,7 @@ namespace corryvreckan {
         XYVector m_spatial_resolution{};
         TMatrixD m_spatial_resolution_matrix_global{3, 3};
         ROOT::Math::DisplacementVector2D<ROOT::Math::Cartesian2D<int>> m_nPixels{};
-        std::vector<std::vector<int>> m_roi{};
+        std::vector<std::vector<std::vector<int>>> m_roi{};
         std::string m_orientation_mode;
     };
 } // namespace corryvreckan

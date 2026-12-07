@@ -41,6 +41,8 @@ Clustering4D::Clustering4D(Configuration& config, std::shared_ptr<Detector> dete
     charge_weighting_ = config_.get<bool>("charge_weighting");
     use_earliest_pixel_ = config_.get<bool>("use_earliest_pixel");
     reject_by_ROI_ = config_.get<bool>("reject_by_roi");
+    m_max_clusters_filter = config_.get<int>("max_clusters_for_filter", -1);
+    m_max_events = config_.get<int>("max_events_for_trend", 200000);
 
     // Plotting
     config_.setDefault<int>("output_plots_charge_max", Units::get(50, "ke"));
@@ -61,6 +63,9 @@ void Clustering4D::initialize() {
     clusterWidthRow = new TH1F("clusterWidthRow", title.c_str(), 25, -0.5, 24.5);
     title = m_detector->getName() + " Cluster Width - Columns;cluster width [columns];events";
     clusterWidthColumn = new TH1F("clusterWidthColumn", title.c_str(), 100, -0.5, 99.5);
+    title = m_detector->getName() +
+            " Cluster Width - Columns vs Rows;cluster width [columns];cluster width [rows];events";
+    clusterWidthColRow = new TH2F("clusterWidthColRow", title.c_str(), 20, -0.5, 19.5, 20, -0.5, 19.5);
     title = m_detector->getName() + " Cluster Charge;cluster charge [e];events";
     clusterCharge = new TH1F("clusterCharge", title.c_str(), charge_nbins, -0.5, charge_maximum - 0.5);
     title = m_detector->getName() + " Cluster Charge (1px clusters);cluster charge [e];events";
@@ -137,9 +142,24 @@ void Clustering4D::initialize() {
     pxTimeMinusSeedTime_vs_pxCharge_4px = new TH2F(
         "pxTimeMinusSeedTime_vs_pxCharge_4px", title.c_str(), 1000, -99.5 * 1.5625, 900.5 * 1.5625, 256, -0.5, 255.5);
 
+    hClustersPerEventTrend = new TH1F("hClustersPerEventTrend",
+        (m_detector->getName() + " Clusters per event (before FilterEvents);event;clusters").c_str(),
+        m_max_events, -0.5, m_max_events - 0.5);
+    hClustersPerEventTrend->SetOption("HIST");
+
+    hClustersPerEventTrendFiltered = new TH1F("hClustersPerEventTrendFiltered",
+        (m_detector->getName() + " Clusters per event (after FilterEvents);event;clusters").c_str(),
+        m_max_events, -0.5, m_max_events - 0.5);
+    hClustersPerEventTrendFiltered->SetOption("HIST");
+
     // Get resolution in time of detector and calculate time cut to be applied
     LOG(DEBUG) << "Time cut to be applied for " << m_detector->getName() << " is "
                << Units::display(time_cut_, {"ns", "us", "ms"});
+}
+
+void Clustering4D::finalize(const std::shared_ptr<ReadonlyClipboard>&) {
+    hClustersPerEventTrend->Write();
+    hClustersPerEventTrendFiltered->Write();
 }
 
 // Sort function for pixels from low to high times
@@ -227,6 +247,7 @@ StatusCode Clustering4D::run(const std::shared_ptr<Clipboard>& clipboard) {
         clusterSize->Fill(static_cast<double>(cluster->size()));
         clusterWidthRow->Fill(static_cast<double>(cluster->rowWidth()));
         clusterWidthColumn->Fill(static_cast<double>(cluster->columnWidth()));
+        clusterWidthColRow->Fill(static_cast<double>(cluster->columnWidth()), static_cast<double>(cluster->rowWidth()));
         clusterCharge->Fill(cluster->charge());
         if(cluster->size() == 1) {
             clusterCharge_1px->Fill(cluster->charge());
@@ -272,6 +293,19 @@ StatusCode Clustering4D::run(const std::shared_ptr<Clipboard>& clipboard) {
     }
 
     clusterMultiplicity->Fill(static_cast<double>(deviceClusters.size()));
+
+    double nClusters = static_cast<double>(deviceClusters.size());
+    hClustersPerEventTrend->Fill(static_cast<double>(m_event_count), nClusters);
+
+    if(m_max_clusters_filter >= 0 && static_cast<int>(deviceClusters.size()) > m_max_clusters_filter) {
+        LOG(DEBUG) << "Discarding event: " << deviceClusters.size() << " clusters exceeds max_clusters_for_filter=" << m_max_clusters_filter;
+        hClustersPerEventTrendFiltered->Fill(static_cast<double>(m_event_count), 0.0);
+        m_event_count++;
+        return StatusCode::Success;
+    }
+
+    hClustersPerEventTrendFiltered->Fill(static_cast<double>(m_event_count), nClusters);
+    m_event_count++;
 
     // Put the clusters on the clipboard
     clipboard->putData(deviceClusters, m_detector->getName());

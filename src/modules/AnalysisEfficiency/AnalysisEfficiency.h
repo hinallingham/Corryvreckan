@@ -19,6 +19,9 @@
 
 #include <TDirectory.h>
 #include "TEfficiency.h"
+#include "TGraph.h"
+#include "TGraphAsymmErrors.h"
+#include "TGraphErrors.h"
 #include "TH2D.h"
 #include "TNamed.h"
 #include "TProfile2D.h"
@@ -51,12 +54,14 @@ namespace corryvreckan {
         // Profile version
         TProfile2D* hPixelEfficiencyMap_trackPos_TProfile;
         TProfile2D* hPixelEfficiencyMap_inPixelROI_trackPos_TProfile;
+        TProfile2D* hPixelEfficiencyMap_effROI_trackPos_TProfile;
         TProfile2D* hChipEfficiencyMap_trackPos_TProfile;
         TProfile2D* hPixelEfficiencyMatrix_TProfile;
         TProfile2D* hGlobalEfficiencyMap_trackPos_TProfile;
 
         // TEfficiency version
         TEfficiency* hPixelEfficiencyMap_trackPos;
+        TEfficiency* hPixelEfficiencyMap_effROI_trackPos;
         TEfficiency* hChipEfficiencyMap_trackPos;
         TEfficiency* hGlobalEfficiencyMap_trackPos;
 
@@ -80,6 +85,9 @@ namespace corryvreckan {
         TH2D* hPosDiffPrevTrack_assocCluster;
         TH2D* hPosDiffPrevTrack_noAssocCluster;
         TH2D* hDistanceCluster_track;
+        // Zoomed-in version of hDistanceCluster_track around +-0.4mm, mirroring hDist_trackCluster_2D_fine in
+        // DUTAssociation. Independent of the accidental-rate feature.
+        TH2D* hDistanceCluster_track_fine;
         TH2D* htimeRes_cluster_size;
 
         // fake rate plots
@@ -109,12 +117,29 @@ namespace corryvreckan {
         double last_track_row = 0.;
         double n_track = 0, n_chi2 = 0, n_dut = 0, n_roi = 0, n_masked = 0, n_frameedge = 0, n_requirecluster = 0;
         std::vector<std::string> require_associated_cluster_on_;
+        std::optional<std::pair<int,int>> m_efficiency_roi_col_{};
+        std::optional<std::pair<int,int>> m_efficiency_roi_row_{};
 
         Matrix<double> prev_hit_ts; // matrix containing previous hit timestamp for every pixel
+
+        // accidental association rate (f_acc): shifted-window method
+        bool m_calculate_accidental_rate = false;
+        bool m_accidental_elliptic_cut = true;
+        double m_accidental_time_cut = 0.;
+        double m_accidental_time_mean = 0.;
+        std::vector<double> m_accidental_window_n_sigma;
+        std::vector<ROOT::Math::XYVector> m_accidental_shifts;
+        ROOT::Math::XYVector m_accidental_spatial_res;
+
+        // counts[direction][n_sigma_index]
+        std::vector<std::vector<long>> m_accidental_total;
+        std::vector<std::vector<long>> m_accidental_matched;
+        std::vector<TH2D*> hAccidentalClusterDistance; // diagnostic: dx,dy of clusters within largest window, per shift direction
 
         void createFakeRatePlots();
         void createInPixelRoiPlots();
         void createTrackTimePlots();
+        void createAccidentalRatePlots();
     };
 
 } // namespace corryvreckan
