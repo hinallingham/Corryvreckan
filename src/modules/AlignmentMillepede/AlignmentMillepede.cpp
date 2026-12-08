@@ -28,6 +28,7 @@ AlignmentMillepede::AlignmentMillepede(Configuration& config, std::vector<std::s
 
     config_.setDefault<bool>("exclude_dut", false);
     config_.setDefault<bool>("legacy_slope", false);
+    config_.setDefault<bool>("constrain_z", true);
     config_.setDefaultArray<bool>("dofs", {true, true, false, true, true, true});
     config_.setDefault<size_t>("iterations", 5);
     config_.setDefault<double>("residual_cut", 0.05);
@@ -39,6 +40,7 @@ AlignmentMillepede::AlignmentMillepede(Configuration& config, std::vector<std::s
     m_excludeDUT = config_.get<bool>("exclude_dut");
     m_dofs = config_.getArray<bool>("dofs");
     m_legacy_slope = config_.get<bool>("legacy_slope");
+    m_constrain_z = config_.get<bool>("constrain_z");
     m_nIterations = config_.get<size_t>("iterations");
     m_rescut = config_.get<double>("residual_cut");
     m_rescut_init = config_.get<double>("residual_cut_init");
@@ -241,9 +243,15 @@ void AlignmentMillepede::setConstraints(const size_t nPlanes) {
         addConstraint(fty, 0.0);
     if(constraints[3] && m_dofs[1])
         addConstraint(sheary, 0.);
-    if(constraints[4] && m_dofs[2])
+    // Translation Z: with straight tracks a common z shift and a common z scale (shift linear in z) of the aligned planes
+    // leave every residual unchanged (absorbed by the track offset and slope), so they are not fixed by the data. With
+    // constrain_z, sum(dz_i) = 0 and sum((z_i - <z>) / var(z) * dz_i) = 0 over the planes in the fit keep the mean z and
+    // the length of the aligned planes as in the input geometry. Without them the z solution drifts along these two
+    // modes (e.g. the spacing grows).
+    if(m_dofs[2] && (m_constrain_z || constraints[4]))
         addConstraint(ftz, 0.0);
-    // if (constraints[5] && m_dofs[2]) addConstraint(fscaz, 0.0);
+    if(m_dofs[2] && (m_constrain_z || constraints[5]))
+        addConstraint(fscaz, 0.0);
     if(constraints[6] && m_dofs[3])
         addConstraint(frx, 0.0);
     if(constraints[7] && m_dofs[4])

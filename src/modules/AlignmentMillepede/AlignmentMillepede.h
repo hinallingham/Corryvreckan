@@ -170,6 +170,7 @@ namespace corryvreckan {
         /// It can be also reasonable to include the DUT in the alignment
         bool m_excludeDUT;
         bool m_legacy_slope;
+        bool m_constrain_z;
     };
 } // namespace corryvreckan
 
