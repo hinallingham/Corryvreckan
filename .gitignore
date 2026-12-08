@@ -44,3 +44,7 @@ CMakeLists.txt.user
 # Ignore python virtual environment:
 .venv/
 venv/
+
+# local build / install trees of this machine
+build*/
+install/
